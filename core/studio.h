@@ -3,7 +3,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-// Serialized calls. Callback copies bytes before return. Negative status means
+// Thread-safe calls; independent operations may run concurrently. Callback
+// copies bytes before return. Negative status means
 // UTF-8 error. 0 metadata (TSV), 1 thumbnail, 2 preview, 3 export, 4 detect, 5
 // fit, 6 level, 7 actual size. 2,3,7 accept 26 floats: EV, warmth, tint,
 // highlights, shadows, whites, blacks, denoise, clockwise quarter turns,

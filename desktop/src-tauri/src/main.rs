@@ -4,6 +4,10 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    },
 };
 use tauri::ipc::Response;
 
@@ -115,6 +119,52 @@ async fn choose(mode: String) -> Result<Vec<PathBuf>, String> {
     })
 }
 #[tauri::command]
+async fn scan(paths: Vec<String>) -> Result<Vec<serde_json::Value>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let count = paths.len();
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(count);
+        let output: Vec<Mutex<Option<Result<String, String>>>> =
+            (0..count).map(|_| Mutex::new(None)).collect();
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= count {
+                        break;
+                    }
+                    let result = process(0, &paths[index], &[])
+                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+                    *output[index].lock().unwrap() = Some(result);
+                });
+            }
+        });
+        let values = output
+            .into_iter()
+            .enumerate()
+            .map(|(i, slot)| {
+                let path = &paths[i];
+                match slot.into_inner().unwrap() {
+                    Some(Ok(meta)) => serde_json::json!({ "path": path, "meta": meta }),
+                    Some(Err(error)) => serde_json::json!({ "path": path, "error": error }),
+                    None => serde_json::json!({ "path": path, "error": "元数据读取失败" }),
+                }
+            })
+            .collect();
+        Ok(values)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn export(
     path: String,
     args: Vec<f32>,
@@ -172,6 +222,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             engine,
             choose,
+            scan,
             export,
             profiles::lens_profiles
         ])

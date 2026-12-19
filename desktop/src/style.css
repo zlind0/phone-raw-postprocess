@@ -191,6 +191,8 @@ p {
   text-align: left;
   padding: 0;
   min-width: 0;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 300px;
 }
 .tile:hover {
   background: none;
@@ -211,6 +213,13 @@ p {
   object-fit: cover;
   position: absolute;
   transition: transform 0.28s;
+}
+.thumb {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
 }
 .tile:hover img {
   transform: scale(1.035);

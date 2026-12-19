@@ -48,10 +48,9 @@ export async function info(op: number, path: string, args?: number[]) {
   const text = new TextDecoder().decode(await call(op, path, args));
   return JSON.parse(text);
 }
-export async function describe(path: string): Promise<Photo> {
-  const [model, lens, focal, eq, w, h, ap] = new TextDecoder()
-    .decode(await call(0, path))
-    .split("\t");
+export type ScanRow = { path: string; meta?: string; error?: string };
+export function parseMeta(path: string, text: string): Photo {
+  const [model, lens, focal, eq, w, h, ap] = text.split("\t");
   return {
     path,
     name: path.split(/[\\/]/).pop()!,
@@ -63,6 +62,9 @@ export async function describe(path: string): Promise<Photo> {
     h: +h,
     ap,
   };
+}
+export async function describe(path: string): Promise<Photo> {
+  return parseMeta(path, new TextDecoder().decode(await call(0, path)));
 }
 // Keep at most one pending slider request. Superseded results never replace a newer frame.
 let queue = Promise.resolve();
@@ -97,8 +99,7 @@ export function useImage(
             if (active) wait(false);
           }
         };
-        if (op === 1) void task();
-        else queue = queue.then(task);
+        queue = queue.then(task);
       },
       op === 7 ? 350 : op === 2 ? 45 : 0,
     );
@@ -107,6 +108,78 @@ export function useImage(
       clearTimeout(timer);
     };
   }, [op, id, photo.path]);
+  useEffect(
+    () => () => {
+      if (frame.url) URL.revokeObjectURL(frame.url);
+    },
+    [frame],
+  );
+  return { url: frame.path === photo.path ? frame.url : "", pending };
+}
+
+// Gallery thumbnails use a bounded worker queue instead of starting every
+// decode at once. Only tiles near the viewport enter this queue.
+const THUMB_WORKERS = 4;
+const thumbQueue: Array<() => void> = [];
+let thumbRunning = 0;
+function nextThumb() {
+  if (thumbRunning >= THUMB_WORKERS) return;
+  const run = thumbQueue.shift();
+  if (!run) return;
+  thumbRunning++;
+  run();
+}
+function doneThumb() {
+  thumbRunning--;
+  nextThumb();
+}
+function enqueueThumb(run: () => void) {
+  thumbQueue.push(run);
+  nextThumb();
+}
+export function useThumb(
+  photo: Photo,
+  op: number,
+  args: number[],
+  error: (s: string) => void,
+  active: boolean,
+) {
+  const [frame, setFrame] = useState({ url: "", path: "" });
+  const [pending, wait] = useState(false);
+  const id = JSON.stringify(args);
+  useEffect(() => {
+    if (!active) {
+      wait(false);
+      setFrame((prev) => (prev.url || prev.path ? { url: "", path: "" } : prev));
+      return;
+    }
+    let live = true;
+    wait(true);
+    enqueueThumb(() => {
+      if (!live) {
+        doneThumb();
+        return;
+      }
+      void (async () => {
+        try {
+          const bytes = await call(op, photo.path, JSON.parse(id));
+          if (!live) return;
+          const url = URL.createObjectURL(
+            new Blob([bytes], { type: "image/jpeg" }),
+          );
+          setFrame({ url, path: photo.path });
+        } catch (e) {
+          if (live) error(String(e));
+        } finally {
+          if (live) wait(false);
+          doneThumb();
+        }
+      })();
+    });
+    return () => {
+      live = false;
+    };
+  }, [op, id, photo.path, active]);
   useEffect(
     () => () => {
       if (frame.url) URL.revokeObjectURL(frame.url);

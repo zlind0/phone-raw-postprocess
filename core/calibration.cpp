@@ -106,7 +106,7 @@ static double patchError(Vec3f linear, int i) {
   return deltaE00(lab(response(linear)), lab(reference(i)));
 }
 
-static Quad targetQuad = {Point2f(0, 0), {600, 0}, {600, 400}, {0, 400}};
+static const Quad targetQuad = {Point2f(0, 0), {600, 0}, {600, 400}, {0, 400}};
 
 static Patches sample(const Frame &f, const Quad &q) {
   Mat patches;

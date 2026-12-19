@@ -62,46 +62,80 @@ static Frame decode(const char *path, bool small) {
   linear.convertTo(f.pixels, CV_32F, 1. / 65535);
   return f;
 }
-static Mat thumbnail(const char *path) {
-  LibRaw raw;
-  check(raw.open_file(path));
-  auto &t = raw.imgdata.thumbnail;
-  int flip = raw.imgdata.sizes.flip;
-  if (!raw.unpack_thumb() && t.tformat == LIBRAW_THUMBNAIL_JPEG) {
-    unique_ptr<void, decltype(&tjDestroy)> h(tjInitDecompress(), tjDestroy);
-    auto data = reinterpret_cast<unsigned char *>(t.thumb);
-    int w, height, sub, cs;
-    if (h && !tjDecompressHeader3(h.get(), data, t.tlength, &w, &height, &sub,
-                                  &cs)) {
-      w = (w + 7) / 8;
-      height = (height + 7) / 8;
-      Mat image(height, w, CV_8UC3);
-      if (!tjDecompress2(h.get(), data, t.tlength, image.data, w, 0, height,
-                         TJPF_RGB, 0)) {
-        if (flip & 4)
-          transpose(image, image);
-        if (flip & 2)
-          cv::flip(image, image, (flip & 4) ? 1 : 0);
-        if (flip & 1)
-          cv::flip(image, image, (flip & 4) ? 0 : 1);
-        return image;
-      }
-    }
-  }
-  return {};
-}
-static vector<uchar> jpeg(const Mat &m, int quality) {
+static vector<uchar> jpeg(const Mat &m, int quality,
+                          int subsampling = TJSAMP_444) {
   unique_ptr<void, decltype(&tjDestroy)> h(tjInitCompress(), tjDestroy);
   unsigned char *data = nullptr;
   unsigned long len = 0;
   if (!h)
     throw runtime_error("JPEG 初始化失败");
   int err = tjCompress2(h.get(), m.data, m.cols, m.step, m.rows, TJPF_RGB,
-                        &data, &len, TJSAMP_444, quality, 0);
+                        &data, &len, subsampling, quality, 0);
   unique_ptr<uchar, decltype(&tjFree)> bytes(data, tjFree);
   if (err)
     throw runtime_error(tjGetErrorStr2(h.get()));
   return {data, data + len};
+}
+// Gallery thumbnails come from the camera's embedded JPEG preview whenever it
+// exists. Decode it at the largest TurboJPEG reduction that fits maxSide instead
+// of rendering RAW, then only encode the small preview for the webview.
+static vector<uchar> embeddedThumbnail(const char *path, int maxSide = 1024) {
+  LibRaw raw;
+  if (raw.open_file(path))
+    return {};
+  auto &t = raw.imgdata.thumbnail;
+  int orient = raw.imgdata.sizes.flip;
+  if (raw.unpack_thumb() || t.tformat != LIBRAW_THUMBNAIL_JPEG ||
+      !t.thumb || t.tlength < 4)
+    return {};
+  auto data = reinterpret_cast<unsigned char *>(t.thumb);
+  unique_ptr<void, decltype(&tj3Destroy)> h(tj3Init(TJINIT_DECOMPRESS),
+                                             tj3Destroy);
+  if (!h || tj3DecompressHeader(h.get(), data, t.tlength))
+    return {};
+  int jw = tj3Get(h.get(), TJPARAM_JPEGWIDTH),
+      jh = tj3Get(h.get(), TJPARAM_JPEGHEIGHT);
+  if (jw <= 0 || jh <= 0)
+    return {};
+  if (!orient && max(jw, jh) <= maxSide)
+    return vector<uchar>(data, data + t.tlength);
+  int count = 0;
+  auto factors = tj3GetScalingFactors(&count);
+  if (!factors || count <= 0)
+    return {};
+  tjscalingfactor pick = factors[0], smallestPick = factors[0];
+  double smallest = 1e9;
+  long best = -1;
+  for (int i = 0; i < count; i++) {
+    int sw = TJSCALED(jw, factors[i]), sh = TJSCALED(jh, factors[i]);
+    double ratio = double(factors[i].num) / factors[i].denom;
+    if (ratio < smallest) {
+      smallest = ratio;
+      smallestPick = factors[i];
+    }
+    if (max(sw, sh) > maxSide)
+      continue;
+    long area = (long)sw * sh;
+    if (area > best) {
+      best = area;
+      pick = factors[i];
+    }
+  }
+  if (best < 0)
+    pick = smallestPick;
+  if (tj3SetScalingFactor(h.get(), pick))
+    return {};
+  int sw = TJSCALED(jw, pick), sh = TJSCALED(jh, pick);
+  Mat image(sh, sw, CV_8UC3);
+  if (tj3Decompress8(h.get(), data, t.tlength, image.data, sw * 3, TJPF_RGB))
+    return {};
+  if (orient & 4)
+    transpose(image, image);
+  if (orient & 2)
+    flip(image, image, (orient & 4) ? 1 : 0);
+  if (orient & 1)
+    flip(image, image, (orient & 4) ? 0 : 1);
+  return jpeg(image, 82, TJSAMP_420);
 }
 static Mat geometry(Mat m, const float *a) {
   int turns = (int(a[8]) % 4 + 4) % 4;
@@ -137,6 +171,22 @@ color::Correction::Correction(const Matx33f &rgb, const float *a,
   // Args 14..22 carry the fitted 3x3 correction matrix; neutral gains scale
   // the white-balanced camera channels before the camera matrix.
   linear = Matx33f(a + 14) * rgb * Matx33f::diag(scale);
+}
+// Keep one decoded preview frame shared across requests, while allowing
+// embedded-thumbnail extraction and independent renders to run concurrently.
+static shared_ptr<const Frame> cachedFrame(const char *path) {
+  struct Cache {
+    mutex lock;
+    string path;
+    shared_ptr<const Frame> frame;
+  };
+  static Cache cache;
+  lock_guard<mutex> guard(cache.lock);
+  if (cache.path != path || !cache.frame) {
+    cache.path = path;
+    cache.frame = make_shared<Frame>(decode(path, true));
+  }
+  return cache.frame;
 }
 static Mat render(const Frame &f, const float *a, size_t count) {
   color::Correction matrix(f.rgb, a, count);
@@ -219,8 +269,6 @@ static string level(const Mat &image) {
 }
 extern "C" int studio(int op, const char *path, const float *a, size_t n,
                       void (*send)(void *, const void *, size_t), void *ctx) {
-  static mutex lock;
-  lock_guard<mutex> guard(lock);
   auto text = [&](const string &s) { send(ctx, s.data(), s.size()); };
   try {
     if (op == 0) {
@@ -228,19 +276,21 @@ extern "C" int studio(int op, const char *path, const float *a, size_t n,
       return 0;
     }
     Mat image;
-    if (op == 1)
-      image = thumbnail(path);
+    if (op == 1) {
+      auto bytes = embeddedThumbnail(path);
+      if (!bytes.empty()) {
+        send(ctx, bytes.data(), bytes.size());
+        return 0;
+      }
+    }
     if (image.empty()) {
-      static string key;
-      static Frame cache;
+      shared_ptr<const Frame> small;
       Frame full;
       if (op == 3 || op == 7)
         full = decode(path, false);
-      else if (key != path) {
-        cache = decode(path, true);
-        key = path;
-      }
-      const auto &f = full.pixels.empty() ? cache : full;
+      else
+        small = cachedFrame(path);
+      const Frame &f = small ? *small : full;
       if (op == 4) {
         text(detect(f));
         return 0;
@@ -264,7 +314,8 @@ extern "C" int studio(int op, const char *path, const float *a, size_t n,
         return 0;
       }
     }
-    auto bytes = jpeg(image, op == 3 ? 97 : op == 1 ? 82 : 93);
+    auto bytes = jpeg(image, op == 3 ? 97 : op == 1 ? 82 : 93,
+                      op == 1 ? TJSAMP_420 : TJSAMP_444);
     send(ctx, bytes.data(), bytes.size());
     return 0;
   } catch (const exception &e) {

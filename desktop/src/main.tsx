@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { memo, useRef, useState, useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -38,7 +38,9 @@ import {
   identity,
   useSaved,
   useImage,
-  describe,
+  useThumb,
+  parseMeta,
+  ScanRow,
   info,
 } from "./engine";
 import { Surface } from "./Surface";
@@ -64,7 +66,29 @@ const labels = [
 ];
 const clean = [...defaults.slice(0, 14), ...identity];
 type Message = (s: string) => void;
-function Thumb({
+// One observer for every tile keeps large libraries cheap to mount.
+const nearHandlers = new WeakMap<Element, (near: boolean) => void>();
+let nearObserver: IntersectionObserver | undefined;
+function observeNear(el: Element, update: (near: boolean) => void) {
+  if (!("IntersectionObserver" in window)) {
+    update(true);
+    return () => {};
+  }
+  nearObserver ??= new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries)
+        nearHandlers.get(entry.target)?.(entry.isIntersecting);
+    },
+    { rootMargin: "600px 0px" },
+  );
+  nearHandlers.set(el, update);
+  nearObserver.observe(el);
+  return () => {
+    nearHandlers.delete(el);
+    nearObserver?.unobserve(el);
+  };
+}
+const Thumb = memo(function Thumb({
   p,
   onError,
   profile,
@@ -73,19 +97,30 @@ function Thumb({
   onError: Message;
   profile?: Profile;
 }) {
+  const box = useRef<HTMLDivElement>(null);
+  const [near, show] = useState(false);
+  useEffect(() => {
+    const el = box.current;
+    if (el) return observeNear(el, show);
+  }, []);
   const reference = profile?.version === 5 && profile.path === p.path;
-  const { url } = useImage(
+  const { url, pending } = useThumb(
     p,
     reference ? 2 : 1,
     reference ? renderArgs(chartDefaults, profile, true) : [],
     onError,
+    near,
   );
-  return url ? (
-    <img src={url} alt={p.name} />
-  ) : (
-    <LoaderCircle className="spin" />
+  return (
+    <div className="thumb" ref={box}>
+      {url ? (
+        <img src={url} alt={p.name} />
+      ) : near && pending ? (
+        <LoaderCircle className="spin" />
+      ) : null}
+    </div>
   );
-}
+});
 function Slider({
   i,
   v,
@@ -545,7 +580,8 @@ function App() {
   }, []);
   const [edits, setEdits] = useSaved<Record<string, Edit>>("edits", {});
   const [toast, msg] = useState(""),
-    [loading, load] = useState(false);
+    [loading, load] = useState(false),
+    [progress, readProgress] = useState({ done: 0, total: 0 });
   useEffect(() => {
     if (toast) {
       const t = setTimeout(() => msg(""), 6000);
@@ -557,26 +593,53 @@ function App() {
   }, []);
   async function pick(mode: string) {
     load(true);
+    readProgress({ done: 0, total: 0 });
     try {
       const paths = await invoke<string[]>("choose", { mode });
       if (!paths.length) {
         if (mode === "folder") msg("未选择目录或目录中没有 DNG");
         return;
       }
+      const replace = mode === "folder" || mode === "start";
+      if (replace) filterBy("");
       const items: Photo[] = [];
-      for (const path of paths)
-        try {
-          items.push(await describe(path));
-        } catch (e) {
-          msg(path.split("/").pop() + " · " + String(e));
+      let failed = 0,
+        firstError = "";
+      const chunk = 64;
+      readProgress({ done: 0, total: paths.length });
+      for (let start = 0; start < paths.length; start += chunk) {
+        const rows = await invoke<ScanRow[]>("scan", {
+          paths: paths.slice(start, start + chunk),
+        });
+        for (const row of rows) {
+          if (row.meta) items.push(parseMeta(row.path, row.meta));
+          else {
+            failed++;
+            if (!firstError)
+              firstError =
+                row.path.split(/[\\/]/).pop() +
+                " · " +
+                (row.error ?? "读取失败");
+          }
         }
+        readProgress({
+          done: Math.min(start + chunk, paths.length),
+          total: paths.length,
+        });
+        if (replace && items.length) list(items.slice());
+      }
+      if (failed)
+        msg(
+          failed +
+            " 张 DNG 读取失败" +
+            (failed === 1 && firstError ? " · " + firstError : ""),
+        );
       if (!items.length) return;
-      filterBy("");
-      list((prev) =>
-        mode === "folder" || mode === "start"
-          ? items
-          : [...items, ...prev.filter((p) => !paths.includes(p.path))],
-      );
+      if (!replace)
+        list((prev) => [
+          ...items,
+          ...prev.filter((p) => !paths.includes(p.path)),
+        ]);
       if (mode === "cards") {
         select(0);
         batch(items);
@@ -586,6 +649,7 @@ function App() {
       msg(String(e));
     } finally {
       load(false);
+      readProgress({ done: 0, total: 0 });
     }
   }
   const selected = active && matchKey(profiles, active.key);
@@ -714,7 +778,9 @@ function App() {
               <div className="grow" />
               <span className="dim">
                 {loading ? <LoaderCircle className="spin" /> : <Grid2X2 />}
-                {filtered.length} 张 DNG
+                {loading && progress.total
+                  ? `正在读取 ${progress.done} / ${progress.total}`
+                  : `${filtered.length} 张 DNG`}
               </span>
             </div>
             <div className="gallery">
