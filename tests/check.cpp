@@ -54,6 +54,14 @@ int main(int argc, char **argv) {
     base.resize(28);
     base.insert(base.end(), {1, 1, 1, std::stof(mask)});
   }
+  // Replay the desktop render vector for controlled comparisons.
+  if (auto values = getenv("STUDIO_ARGS")) {
+    istringstream in(values);
+    base.clear();
+    float value;
+    while (in >> value)
+      base.push_back(value);
+  }
   int fail = 0;
   auto args = arguments(argc, argv);
   for (size_t i = 0; i < args.size(); i++)

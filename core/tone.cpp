@@ -19,43 +19,37 @@ static Mat baseLayer(const Mat &ev, int radius, float regularization) {
   return slope.mul(ev) + offset;
 }
 
-// Single-frame exposure fusion inspired by Brooks & Reddy's HDR+ finish.
-// Blend the difference pyramid: A + w*(B-A) needs only one Laplacian
-// pyramid. Work in sqrt luminance for exposure weighting and reconstruction.
-static Mat exposureGain(const Mat &luma, float ratio, float contrast) {
-  Mat base, bright, weight;
-  sqrt(luma, base);
-  cv::min(base * std::sqrt(ratio), 1., bright);
-  cv::max(bright, base, bright); // preserve scene highlights above white
-  // Normalized Gaussian weights centered on 0.5, sigma 0.2.
-  exp(((bright - .5).mul(bright - .5) -
-       (base - .5).mul(base - .5)) / .08, weight);
-  divide(1., weight + 1., weight);
-
-  Mat delta = bright - base;
-  std::vector<Mat> bands;
-  while (bands.size() < 5 && std::min(delta.rows, delta.cols) >= 4) {
-    Mat coarse, up, mask;
-    pyrDown(delta, coarse);
-    pyrUp(coarse, up, delta.size());
-    bands.push_back((delta - up).mul(weight));
-    pyrDown(weight, mask);
-    weight = mask;
-    delta = coarse;
-  }
-  Mat blend = delta.mul(weight);
-  for (auto it = bands.rbegin(); it != bands.rend(); ++it) {
-    Mat up;
-    pyrUp(blend, up, it->size());
-    blend = up + *it * (contrast / 50.f);
-  }
-  // Bound the result between the two exposures, including near black.
-  cv::max(blend, 0., blend);
-  cv::min(blend, bright - base, blend);
-  Mat gain;
-  divide(blend, base + .0001, gain);
-  log(1. + gain, gain);
-  return gain * (2.f / std::log(2.f));
+// Fuse virtual exposures in stops. Gaussian exposure scores in log
+// luminance give a weighted mean of EV offsets. Use the large-scale
+// layer for exposure selection so fine reflections keep their contrast.
+static Mat exposureGain(const Mat &ev, float ratio, float contrast) {
+  Mat base = baseLayer(ev, 36, .65f);
+  Mat fine = baseLayer(ev, 5, .22f);
+  Mat gain(ev.size(), CV_32F);
+  float range = .5f * log2f(ratio);
+  float amount = std::min(1.f, range);
+  // Avoid steepening shadows on already dark frames.
+  float key = std::clamp(float(mean(base)[0]) + 2.f, 0.f, 1.f);
+  for (int y = 0; y < ev.rows; ++y)
+    for (int x = 0; x < ev.cols; ++x) {
+      float b = base.at<float>(y, x);
+      float e = ev.at<float>(y, x);
+      auto score = [](float stops) { return expf(-.125f * stops * stops); };
+      float bright = score(b + range);
+      float dim = score(b - range);
+      float fusion = range * (bright - dim) / (bright + dim + 2 * score(b));
+      float detail = .6f * (e - b) + .4f * (e - fine.at<float>(y, x));
+      float local = (contrast - 18.f) * .020f * tanhf(detail * 1.4f);
+      float mid = .73f * tanhf((b + .65f) * 1.35f) - .24f;
+      mid = std::min(mid, .49f - .28f * tanhf(std::max(0.f, b - .55f)));
+      // Reserve room before the SDR shoulder in broad, bright regions.
+      float over = std::max(0.f, b - 1.7f);
+      mid -= .65f * over * over / (1.f + over * over);
+      if (mid < 0 && b < 0)
+        mid *= key;
+      gain.at<float>(y, x) = fusion + amount * (mid + local);
+    }
+  return gain;
 }
 
 // One low-resolution guide for both preview and full-size output. Each pixel
@@ -68,19 +62,17 @@ Mat toneGuide(const Frame &f, const color::Correction &matrix, float mapping,
   double scale = std::min(1., 960. / std::max(f.pixels.rows, f.pixels.cols));
   Mat small;
   resize(f.pixels, small, {}, scale, scale, INTER_AREA);
-  Mat luma(small.size(), CV_32F);
   Mat ev(small.size(), CV_32F), dark(small.size(), CV_32F);
   for (int y = 0; y < ev.rows; y++)
     for (int x = 0; x < ev.cols; x++) {
       Vec3f v = matrix * small.at<Vec3f>(y, x);
       float l = v.dot(Vec3f(.2126f, .7152f, .0722f));
-      luma.at<float>(y, x) = std::max(0.f, l);
       ev.at<float>(y, x) = log2f((std::max(0.f, l) + .0005f) / .18f);
       dark.at<float>(y, x) = std::max(0.f, std::min({v[0], v[1], v[2]}));
     }
   Mat hdr, medium;
   if (fuse)
-    hdr = exposureGain(luma, compression, contrast);
+    hdr = exposureGain(ev, compression, contrast);
   if (clarity)
     medium = baseLayer(ev, 10, .50f);
   if (haze) {

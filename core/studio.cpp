@@ -97,22 +97,29 @@ static Frame decode(const char *path, bool small, int options) {
           auto &v = row[x];
           if (v[1] < .98f * greenWhite)
             continue;
-          // Require both other channels to support a bright highlight.
-          float excess = min(v[0], v[2]) / greenWhite - 1.f;
-          if (excess <= 0)
-            continue;
-          float weight = clamp((v[1] / greenWhite - .98f) * 50, 0.f, 1.f) *
-                         clamp(excess * 50, 0.f, 1.f);
-          // A second clipped channel biases the mean. Fade towards
-          // neutral using the brighter signal as the remaining estimate.
-          float second = max(v[0] / redWhite, v[2] / blueWhite);
-          float multi = clamp((second - .9f) * 10, 0.f, 1.f);
+          // Green clips first. In cool highlights red can still be below
+          // green white when blue is well above it. Requiring both to
+          // exceed white leaves a magenta band at the clipping boundary.
           float mean = .5f * (v[0] + v[2]);
-          float target = mean + multi * (max(v[0], v[2]) - mean);
-          float neutral = weight * max(multi, clamp(excess * 3, 0.f, 1.f));
-          v[1] = saturate_cast<ushort>(v[1] + weight * (target - v[1]));
+          if (mean <= v[1])
+            continue;
+          auto smooth = [](float t) {
+            t = clamp(t, 0.f, 1.f);
+            return t * t * (3.f - 2.f * t);
+          };
+          float weight = smooth((v[1] / greenWhite - .98f) * 50.f) *
+                         smooth((min(v[0], v[2]) / greenWhite - .60f) * 5.f);
+          float second = max(v[0] / redWhite, v[2] / blueWhite);
+          float multi = smooth((second - .85f) / .15f);
+          // When two channels saturate, carry the remaining channel's
+          // texture into the neutral highlight instead of flattening it.
+          float lowerWhite = min(redWhite, blueWhite);
+          float remaining = redWhite > blueWhite ? v[0] : v[2];
+          mean += multi * .5f * max(0.f, remaining - lowerWhite);
+          float neutral = weight * max(multi, smooth((mean / greenWhite - 1.f) * 2.f));
+          v[1] = saturate_cast<ushort>(v[1] + weight * (mean - v[1]));
           for (int c : {0, 2})
-            v[c] = saturate_cast<ushort>(v[c] + neutral * (target - v[c]));
+            v[c] = saturate_cast<ushort>(v[c] + neutral * (mean - v[c]));
         }
       }
     });
@@ -276,6 +283,38 @@ static void adjustColor(float *c, float saturation, float vibrance) {
   for (int k = 0; k < 3; k++)
     c[k] = luma + (c[k] - luma) * factor;
 }
+// Roll off the peak before reducing chroma. A luminance-only shoulder
+// can leave saturated channels above white, especially after calibration.
+static void fitGamut(float *c, float y) {
+  float peak = std::max({c[0], c[1], c[2]});
+  // A negative component after camera calibration also shifts hue when
+  // clipped. Bring the whole colour toward the neutral axis together.
+  float low = std::min({c[0], c[1], c[2]});
+  if (low < 0) {
+    float scale = y / (y - low);
+    for (int k = 0; k < 3; ++k)
+      c[k] = y + (c[k] - y) * scale;
+    peak = y + (peak - y) * scale;
+  }
+  if (peak <= .75f)
+    return;
+  float over = peak - .75f;
+  float limit = 1.f - .25f / (1.f + over / .25f);
+  float dim = 1.f - .40f * (1.f - limit / peak);
+  for (int k = 0; k < 3; ++k)
+    c[k] *= dim;
+  y *= dim;
+  float span = peak * dim - y;
+  float headroom = 1.f - y;
+  if (span <= .75f * headroom)
+    return;
+  float excess = span - .75f * headroom;
+  float scale = (headroom - .25f * headroom /
+                 (1.f + excess / (.25f * headroom))) / span;
+  for (int k = 0; k < 3; ++k)
+    c[k] = y + (c[k] - y) * scale;
+}
+
 static Mat render(const Frame &f, const float *a, size_t count, int options,
                   float compression, float contrast) {
   color::Correction matrix(f.rgb, a, count);
@@ -287,6 +326,7 @@ static Mat render(const Frame &f, const float *a, size_t count, int options,
   Mat guide = toneGuide(f, matrix, a[23] / 100, a[24] / 100, a[25] / 100,
                         compression, contrast);
   bool profileCurve = (options & dng::Curve) && !f.profile.curve.empty();
+  float hdr = a[23] * .01f * std::min(1.f, log2f(compression) * .5f);
   float saturation = a[26] * .01f, vibrance = a[27] * .01f;
   Mat out(f.pixels.size(), CV_8UC3);
   // Sample the same luminance curve for interactive and full-resolution output.
@@ -297,7 +337,14 @@ static Mat render(const Frame &f, const float *a, size_t count, int options,
     float y = x * exp2f(.018f * (a[3] * h * h + a[4] * s) + .012f * a[5] * h);
     y += a[6] * .00055f * s * s;
     y = color::shoulder(y);
-    curve[i] = profileCurve ? f.profile.map(max(0.f, y)) : max(0.f, y);
+    y = max(0.f, y);
+    float mapped = profileCurve ? f.profile.map(y) : y;
+    // Fade out excess profile lift as we approach the shoulder. Keep
+    // contrast between diffuse highlights and specular reflections.
+    float lift = max(0.f, mapped - y);
+    float u = std::clamp((y - .18f) / .32f, 0.f, 1.f);
+    float result = mapped - hdr * u * u * (3 - 2 * u) * lift;
+    curve[i] = i ? max(curve[i - 1], result) : result;
   }
   static const auto lut = [] {
     vector<uchar> t(65536);
@@ -335,6 +382,7 @@ static Mat render(const Frame &f, const float *a, size_t count, int options,
         for (int k = 0; k < 3; k++)
           c[k] = v[k] * gain + curve[0];
         adjustColor(c, saturation, vibrance);
+        fitGamut(c, t);
         for (int k = 0; k < 3; k++)
           dst[x][k] = lut[saturate_cast<ushort>(c[k] * 65535)];
       }
