@@ -166,3 +166,79 @@ fn landscape() {
         fs::write(source(&format!(".deps/test/{name}-export.jpg")), jpeg).unwrap();
     }
 }
+
+#[test]
+#[ignore = "requires local DNGs in example_dngs"]
+fn auto_samples() {
+    let dir = source(".deps/auto");
+    fs::create_dir_all(&dir).unwrap();
+    let mut files: Vec<_> = fs::read_dir(source("example_dngs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| dng(p))
+        .collect();
+    files.sort();
+    assert!(!files.is_empty());
+    for (i, file) in files.iter().enumerate() {
+        let path = file.to_str().unwrap();
+        let mut args = vec![0.; 34];
+        for j in [12, 13, 14, 18, 22, 28, 29, 30] {
+            args[j] = 1.;
+        }
+        args[23] = 75.;
+        args[31..].copy_from_slice(&[31., 4., 50.]);
+        let before = process(2, path, &args).unwrap();
+        let start = std::time::Instant::now();
+        let auto = process(8, path, &args).unwrap();
+        let result: Value = serde_json::from_slice(&auto).unwrap();
+        let values: [f32; 3] = serde_json::from_value(result["values"].clone()).unwrap();
+        #[cfg(windows)]
+        {
+            assert_eq!(result["ccmnet"], true);
+            assert_eq!(result["zeroec"], true);
+        }
+        println!("{i} {values:?} {:?}", start.elapsed());
+        assert!(values[0].abs() <= 4. && values[1..].iter().all(|v| v.abs() <= 100.));
+        args[..3].copy_from_slice(&values);
+        assert_eq!(auto, process(8, path, &args).unwrap());
+        fs::write(format!("{dir}/{i}-0.jpg"), before).unwrap();
+        fs::write(format!("{dir}/{i}-1.jpg"), process(2, path, &args).unwrap()).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires the four local ColorChecker DNGs"]
+fn auto_neutrals() {
+    // Diagnostic only. Treat each chart like an ordinary photo without
+    // supplying its location or fitted calibration to the estimator.
+    let mut totals = [0_f32; 2];
+    for (card, lens) in CARDS {
+        let calibration = profile(card);
+        let mut args = vec![0.; 31];
+        for i in [12, 13, 14, 18, 22, 28, 29, 30] {
+            args[i] = 1.;
+        }
+        let result: Value = serde_json::from_slice(&process(8, &source(card), &args).unwrap()).unwrap();
+        #[cfg(windows)]
+        assert_eq!(result["ccmnet"], true);
+        let values: [f32; 3] = serde_json::from_value(result["values"].clone()).unwrap();
+        let error = |warmth: f32, tint: f32| {
+            let grey = [
+                (0.008 * warmth).exp2() / calibration[28],
+                (0.006 * tint).exp2() / calibration[29],
+                (-0.008 * warmth).exp2() / calibration[30],
+            ];
+            let norm = grey.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let cos = grey.iter().sum::<f32>() / (3_f32.sqrt() * norm);
+            cos.clamp(-1., 1.).acos().to_degrees()
+        };
+        let angle = error(values[1], values[2]);
+        assert!(angle.is_finite());
+        let baseline = error(0., 0.);
+        totals[0] += baseline;
+        totals[1] += angle;
+        println!("{lens} grey reproduction angle: {baseline:.2} -> {angle:.2} deg");
+    }
+    #[cfg(windows)]
+    assert!(totals[1] < totals[0]);
+}

@@ -6,7 +6,9 @@ extern "C" {
 // Thread-safe calls; independent operations may run concurrently. Callback
 // copies bytes before return. Negative status means
 // UTF-8 error. 0 metadata (TSV), 1 thumbnail, 2 preview, 3 export, 4 detect, 5
-// fit, 6 level, 7 actual size. 2,3,7 accept 28 base floats: EV, warmth, tint,
+// fit, 6 level, 7 actual size, 8 auto (same arguments as preview, returns JSON
+// {"values":[EV, warmth, tint],"ccmnet":bool,"zeroec":bool}).
+// 2,3,7,8 accept 28 base floats: EV, warmth, tint,
 // highlights, shadows, whites, blacks, denoise, clockwise quarter turns,
 // degrees, normalized x/y/w/h, row-major 3x3 color matrix, HDR+ strength [0,100],
 // clarity and dehaze [-100,100], saturation and vibrance [-100,100]. Legacy
@@ -16,7 +18,7 @@ extern "C" {
 // gains after the 28 base values (31 floats total); the 3x3 slot carries the
 // fitted correction matrix. Legacy 29-float V5 inputs with 26 base values are
 // accepted with zero saturation and vibrance.
-// Desktop adds a 32nd float to the 31-value layout for ops 2/3/6/7.
+// Desktop adds a 32nd float to the 31-value layout for ops 2/3/6/7/8.
 // Optional floats 33/34 specify HDR+ compression [1,16] and local contrast
 // [0,100], defaulting to 4 and 50.
 // Mask bits 1/2/4/8/16 enable signed baseline, profile curve, WB

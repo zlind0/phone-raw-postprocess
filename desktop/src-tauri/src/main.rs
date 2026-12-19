@@ -34,7 +34,7 @@ fn dng(path: &Path) -> bool {
 }
 fn process(op: i32, path: &str, args: &[f32]) -> Result<Vec<u8>, String> {
     if !dng(Path::new(path))
-        || !(0..=7).contains(&op)
+        || !(0..=8).contains(&op)
         || args.iter().any(|v| !v.is_finite() || v.abs() > 100.)
     {
         return Err("DNG 路径或编辑参数无效".into());

@@ -78,6 +78,12 @@ static Frame decode(const char *path, bool small, int options) {
   for (int i = 0; i < 3; i++)
     for (int j = 0; j < 3; j++)
       f.rgb(i, j) = d.color.rgb_cam[i][j];
+  for (int i = 0; i < 3; ++i) {
+    f.wb[i] = d.color.pre_mul[i];
+    for (int j = 0; j < 3; ++j)
+      for (int k = 0; k < 2; ++k)
+        f.cm[k](i, j) = d.color.dng_color[k].colormatrix[i][j];
+  }
   int w, h, c, b;
   raw.get_mem_image_format(&w, &h, &c, &b);
   if (c != 3 || b != 16 || w < 2 || h < 2)
@@ -316,7 +322,7 @@ static void fitGamut(float *c, float y) {
 }
 
 static Mat render(const Frame &f, const float *a, size_t count, int options,
-                  float compression, float contrast) {
+                  float compression, float contrast, int samplesPerUnit = 8192) {
   color::Correction matrix(f.rgb, a, count);
   bool baseline = options & dng::Baseline;
   if ((options & dng::Normalize) && f.wbWhite > 0)
@@ -330,9 +336,10 @@ static Mat render(const Frame &f, const float *a, size_t count, int options,
   float saturation = a[26] * .01f, vibrance = a[27] * .01f;
   Mat out(f.pixels.size(), CV_8UC3);
   // Sample the same luminance curve for interactive and full-resolution output.
-  vector<float> curve(65537);
-  for (int i = 0; i <= 65536; i++) {
-    float x = i / 8192.f;
+  const int steps = samplesPerUnit * 8;
+  vector<float> curve(steps + 1);
+  for (int i = 0; i <= steps; i++) {
+    float x = float(i) / samplesPerUnit;
     float s = 1 / (1 + 8 * x), h = x / (x + .35f);
     float y = x * exp2f(.018f * (a[3] * h * h + a[4] * s) + .012f * a[5] * h);
     y += a[6] * .00055f * s * s;
@@ -374,7 +381,7 @@ static Mat render(const Frame &f, const float *a, size_t count, int options,
           v = (v - Vec3f::all(veil)) * (adjustment[0] / (1 - veil));
         }
         float l = max(0.f, v.dot(Vec3f(.2126f, .7152f, .0722f)));
-        float u = min(65535.f, l * 8192);
+        float u = min(float(steps - 1), l * samplesPerUnit);
         int j = int(u);
         float t = curve[j] + (u - j) * (curve[j + 1] - curve[j]);
         float gain = (t - curve[0]) / max(l, 1e-7f);
@@ -415,6 +422,163 @@ static string level(const Mat &image) {
     throw runtime_error("没有可靠的水平或垂直线，请手动微调");
   return to_string((30 - best) * .5);
 }
+// Estimate a residual in the slider basis, since LibRaw already applied
+// as-shot WB. Near-neutral surfaces and neutral edges vote independently.
+static Vec2f residualWhite(const Mat &pixels, const Vec3f &neutral) {
+  Vec2f sums[2] = {};
+  float weights[2] = {};
+  auto vote = [&](Vec3f c, int group) {
+    float lo = min({c[0], c[1], c[2]}), hi = max({c[0], c[1], c[2]});
+    if (lo < .008f || hi > 2 * lo)
+      return;
+    float r = log2f(c[0] / c[1]), b = log2f(c[2] / c[1]);
+    float w = expf(-6 * (r * r + b * b)) * min(1.f, lo * 12);
+    sums[group] += Vec2f((b - r) / .016f, (r + b) / .012f) * w;
+    weights[group] += w;
+  };
+  for (int y = 1; y < pixels.rows; y++)
+    for (int x = 1; x < pixels.cols; x++) {
+      Vec3f p = pixels.at<Vec3f>(y, x);
+      if (max({p[0], p[1], p[2]}) >= .97f)
+        continue;
+      vote(p.mul(neutral), 0);
+      for (auto q : {pixels.at<Vec3f>(y - 1, x), pixels.at<Vec3f>(y, x - 1)}) {
+        Vec3f d = (p - q).mul(neutral);
+        vote(d[1] < 0 ? -d : d, 1);
+      }
+    }
+  // Shrink to the camera prior on monochromatic or low-detail scenes.
+  float n = float(pixels.total());
+  Vec2f surface = sums[0] / (weights[0] + .08f * n);
+  Vec2f edge = sums[1] / (weights[1] + .025f * n);
+  Vec2f wb = (surface * .45f + edge * .55f) *
+             (1.f / (1.f + float(norm(surface - edge)) / 18.f));
+  return {roundf(clamp(wb[0], -16.f, 16.f)), roundf(clamp(wb[1], -12.f, 12.f))};
+}
+
+static string autoAdjust(const Frame &f, const float *input, int options,
+                         float compression, float contrast) {
+  Frame proxy = f;
+  double scale = min(1., 192. / max(f.pixels.cols, f.pixels.rows));
+  Size size(max(1, cvRound(f.pixels.cols * scale)),
+            max(1, cvRound(f.pixels.rows * scale)));
+  resize(f.pixels, proxy.pixels, size, 0, 0, INTER_AREA);
+  float a[color::args];
+  copy_n(input, color::args, a);
+  Vec3f neutral(a + color::baseArgs);
+  Vec2f wb;
+  bool neural = false;
+#ifdef STUDIO_CCMNET
+  if (neutral == Vec3f::all(1))
+    neural = ccmWhite(f, wb);
+#endif
+  if (neural) {
+    // Temper large departures from the camera prior in mixed lighting.
+    wb *= .85f / std::max(1.f, float(norm(wb)) / 36.f);
+    wb[0] = roundf(clamp(wb[0], -100.f, 100.f));
+    wb[1] = roundf(clamp(wb[1], -100.f, 100.f));
+  } else {
+    wb = residualWhite(proxy.pixels, neutral);
+  }
+  a[0] = 0;
+  a[1] = wb[0];
+  a[2] = wb[1];
+  // Meter the full scene before crop and denoise. Use the real display
+  // pipeline so the camera curve, neutral gains and HDR fusion are included.
+  fill(a + 7, a + 12, 0.f);
+  a[12] = a[13] = 1;
+  auto simulate = [&](float ev) {
+    a[0] = ev;
+    return render(proxy, a, color::args, options, compression, contrast, 512);
+  };
+  auto meter = [](const Mat &preview) {
+    int hist[256] = {};
+    for (int y = 0; y < preview.rows; y++)
+      for (int x = 0; x < preview.cols; x++) {
+        Vec3b p = preview.at<Vec3b>(y, x);
+        ++hist[(54 * p[0] + 183 * p[1] + 19 * p[2]) >> 8];
+      }
+    auto percentile = [&](float q) {
+      int rank = int(q * (preview.total() - 1));
+      int i = 0;
+      while (i < 255 && (rank -= hist[i]) >= 0)
+        ++i;
+      return float(i);
+    };
+    return Vec2f(.6f * percentile(.5f) + .4f * percentile(.75f), percentile(.98f));
+  };
+  Mat preview = simulate(0);
+  Vec2f base = meter(preview);
+  float mid = base[0], bright = base[1];
+  bool learnedExposure = false;
+#ifdef STUDIO_CCMNET
+  Mat target = exposureTarget(preview);
+  learnedExposure = !target.empty();
+  float ev = 0;
+  if (learnedExposure && bright >= 8) {
+    // Fit the neural local correction to one global RAW exposure using
+    // the actual HDR+ response. Ignore colour changes and limit leverage
+    // of extreme local changes that a single slider cannot reproduce.
+    auto luma = [](Vec3b p) {
+      return .2126f * p[0] + .7152f * p[1] + .0722f * p[2];
+    };
+    Mat delta(preview.size(), CV_32F);
+    for (int y = 0; y < preview.rows; ++y)
+      for (int x = 0; x < preview.cols; ++x)
+        delta.at<float>(y, x) = clamp(target.at<float>(y, x) -
+            luma(preview.at<Vec3b>(y, x)), -65.f, 65.f);
+    float step = mean(delta)[0] < 0 ? -.8f : .8f;
+    Mat trial = simulate(step);
+    double numerator = 0, denominator = 0, lift = 0, dim = 0;
+    for (int y = 0; y < preview.rows; ++y)
+      for (int x = 0; x < preview.cols; ++x) {
+        float start = luma(preview.at<Vec3b>(y, x));
+        float slope = (luma(trial.at<Vec3b>(y, x)) - start) / step;
+        if (start < 6 || start > 249 || slope <= 0)
+          continue;
+        // Local contrast changes often darken a bright sky while lifting
+        // the foreground. Weight the midtones and measure sign agreement.
+        float weight = clamp((245 - start) / 75.f, .15f, 1.f);
+        float change = delta.at<float>(y, x);
+        lift += weight * max(change, 0.f);
+        dim += weight * max(-change, 0.f);
+        numerator += weight * slope * change;
+        denominator += weight * (slope * slope + 225);
+      }
+    if (denominator > 0)
+      ev = float(numerator / denominator);
+    if (lift + dim > 0)
+      ev *= float(std::abs(lift - dim) / (lift + dim));
+    if (ev > 0)
+      ev *= clamp((262 - bright) / 42.f, .3f, 1.f);
+  }
+#else
+  float ev = .75f * log2f(135.f / max(12.f, mid)) +
+             .65f * log2f(225.f / max(25.f, bright));
+  if (ev > 0)
+    ev *= clamp((260 - bright) / 42.f, .25f, 1.f);
+  if (bright < 8)
+    ev = 0;
+  // Probe the local display response. HDR fusion and the shoulder make
+  // equal EV steps produce very different changes in display brightness.
+  if (ev > .05f) {
+    ev = min(ev, 1.5f);
+    Vec2f trial = meter(simulate(ev));
+    if (trial[0] > 145 && trial[0] > mid)
+      ev *= clamp((145 - mid) / (trial[0] - mid), 0.f, 1.f);
+    else if (trial[0] < 115 && trial[1] < 230)
+      ev += min(.25f, min((115 - trial[0]) / 90, (230 - trial[1]) / 80));
+    if (trial[1] > 240 && trial[1] > bright)
+      ev *= clamp((max(240.f, bright + 2) - bright) / (trial[1] - bright), .3f, 1.f);
+  }
+#endif
+  ev = roundf(clamp(ev, -1.5f, 1.5f) * 20) / 20;
+  return string(R"({"ccmnet":)") + (neural ? "true" : "false") +
+         R"(,"zeroec":)" + (learnedExposure ? "true" : "false") +
+         R"(,"values":[)" + to_string(ev) + "," + to_string(int(wb[0])) + "," +
+         to_string(int(wb[1])) + "]}";
+}
+
 extern "C" int studio(int op, const char *path, const float *a, size_t n,
                       void (*send)(void *, const void *, size_t), void *ctx) {
   auto text = [&](const string &s) { send(ctx, s.data(), s.size()); };
@@ -443,7 +607,7 @@ extern "C" int studio(int op, const char *path, const float *a, size_t n,
           throw runtime_error("无效的 HDR+ 参数");
         n -= 2;
       }
-      if ((op == 2 || op == 3 || op == 6 || op == 7) && n == color::args + 1) {
+      if ((op == 2 || op == 3 || op == 6 || op == 7 || op == 8) && n == color::args + 1) {
         float mask = a[color::args];
         if (!(mask >= 0 && mask <= 31) || mask != int(mask))
           throw runtime_error("无效的 RAW 选项");
@@ -485,6 +649,10 @@ extern "C" int studio(int op, const char *path, const float *a, size_t n,
         a = normalized;
       } else if (n != color::args)
         throw runtime_error("参数错误");
+      if (op == 8) {
+        text(autoAdjust(f, a, options, compression, contrast));
+        return 0;
+      }
       image = render(f, a, color::args, options, compression, contrast);
       if (op == 6) {
         text(level(image));

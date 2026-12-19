@@ -67,6 +67,11 @@ function Expand-Tar([string]$Archive, [string]$DirName) {
     }
 }
 
+Get-Archive 'ort.zip' @('https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-win-x64-1.22.0.zip') '174c616efc0271194488642a72f1a514e01487da4dfe84c49296d66e40ebe0da'
+if (!(Test-Path (Join-Path $deps 'onnxruntime-win-x64-1.22.0/lib/onnxruntime.dll'))) {
+    Expand-Archive -LiteralPath (Join-Path $deps 'ort.zip') -DestinationPath $deps -Force
+}
+
 function Invoke-CMakeBuild([string]$Source, [string]$Build, [string[]]$Defines, [int]$Jobs = 6) {
     & $cmake -S $Source -B $Build -A x64 @Defines
     if ($LASTEXITCODE -ne 0) { throw "CMake configure failed for $Source" }

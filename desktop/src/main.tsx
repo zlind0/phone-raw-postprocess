@@ -39,6 +39,7 @@ import {
   identity,
   useSaved,
   useImage,
+  analyze,
   useThumb,
   parseMeta,
   ScanRow,
@@ -174,9 +175,11 @@ function Editor({
   profile,
   msg,
   edit,
-  save,
+  save: persist,
+  fresh,
   back,
 }: {
+  fresh: boolean;
   previous?: Edit;
   edit: Edit;
   save: (v: Edit) => void;
@@ -197,6 +200,28 @@ function Editor({
   const useNeutral = edit.useNeutral ?? reference;
   const raw = edit.rawOptions ?? allRaw;
   const args = renderArgs(v, profile, useNeutral, enabled, raw);
+  const [analyzing, setAnalyzing] = useState(fresh && !reference);
+  const cancel = useRef<(() => void) | undefined>(undefined);
+  function save(next: Edit) {
+    cancel.current?.();
+    setAnalyzing(false);
+    persist(next);
+  }
+  const analysisId = JSON.stringify(args);
+  useEffect(() => {
+    if (!analyzing || reference) return;
+    const stop = analyze(
+      p.path,
+      analysisId,
+      ({ values, ...auto }) => save({ ...edit, auto, values: [...values, ...v.slice(3)] }),
+      (err) => {
+        setAnalyzing(false);
+        msg("自动调整失败，保留原参数。" + err);
+      },
+    );
+    cancel.current = stop;
+    return stop;
+  }, [analyzing, reference, p.path, analysisId]);
   const { url, pending } = useImage(
     p,
     zoom !== 1 ? 7 : 2,
@@ -206,11 +231,12 @@ function Editor({
         ? [...args.slice(0, 10), ...bounds, ...args.slice(14)]
         : args,
     msg,
+    analyzing,
   );
   function update(i: number, ...n: number[]) {
     const values = v.slice();
     values.splice(i, n.length, ...n);
-    save({ ...edit, values });
+    save({ ...edit, values, auto: i < 3 ? undefined : edit.auto });
   }
   async function output() {
     wait(true);
@@ -267,7 +293,7 @@ function Editor({
         </button>
         <button
           className="primary"
-          disabled={busy || cropping || pending || !url}
+          disabled={busy || cropping || analyzing || pending || !url}
           onClick={output}
         >
           {busy ? <LoaderCircle className="spin" /> : <Download />}
@@ -286,13 +312,19 @@ function Editor({
             <span>
               {p.w} × {p.h}　DNG
             </span>
-            {pending ? (
+            {analyzing ? (
+              <span><LoaderCircle className="spin" />自动分析中</span>
+            ) : pending ? (
               <span>
                 <LoaderCircle className="spin" />
                 渲染中
               </span>
             ) : compare ? (
               <span>原始显影</span>
+            ) : edit.auto ? (
+              <span>
+                曝光 {edit.auto.zeroec ? "ZeroEC" : "统计"} · 白平衡 {edit.auto.ccmnet ? "CCMNet" : "统计"}
+              </span>
             ) : null}
             <button disabled={cropping} onClick={() => enlarge(zoom === 1 ? "native" : 1)}>
               <Maximize2 />
@@ -316,6 +348,16 @@ function Editor({
               重置
             </button>
           </div>
+          {!reference && (
+            <div className="row">
+              <button disabled={analyzing || busy} onClick={() => setAnalyzing(true)}>
+                自动曝光与白平衡
+              </button>
+              <button className="text" onClick={() => update(0, 0, 0, 0)}>
+                恢复原值
+              </button>
+            </div>
+          )}
           <div className="profile">
             <label>
               <SwatchBook />
@@ -792,7 +834,8 @@ function App() {
         </>
       ) : active ? (
         <Editor
-          key={active.path}
+          key={editKey}
+          fresh={!edits[editKey]}
           p={active}
           msg={msg}
           profileKey={selected}
@@ -801,7 +844,7 @@ function App() {
           edit={
             edits[editKey] ?? { values: isReference ? chartDefaults : defaults }
           }
-          save={(v) => setEdits({ ...edits, [editKey]: v })}
+          save={(v) => setEdits((prev) => ({ ...prev, [editKey]: v }))}
           back={() => open(undefined)}
         />
       ) : (

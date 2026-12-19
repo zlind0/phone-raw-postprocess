@@ -26,7 +26,13 @@ export type Profile = {
   after: number;
   mm: string;
 };
+type AutoResult = {
+  values: [number, number, number];
+  ccmnet: boolean;
+  zeroec: boolean;
+};
 export type Edit = {
+  auto?: Omit<AutoResult, "values">;
   values: number[];
   enabled?: boolean;
   useNeutral?: boolean;
@@ -69,11 +75,32 @@ export async function describe(path: string): Promise<Photo> {
 }
 // Keep at most one pending slider request. Superseded results never replace a newer frame.
 let queue = Promise.resolve();
+// Share the preview queue so skipped photos never start a queued RAW decode.
+export function analyze(
+  path: string,
+  id: string,
+  apply: (result: AutoResult) => void,
+  fail: (message: string) => void,
+) {
+  let active = true;
+  queue = queue.then(async () => {
+    if (!active) return;
+    try {
+      const result: AutoResult = await info(8, path, JSON.parse(id));
+      if (active) apply(result);
+    } catch (e) {
+      if (active) fail(String(e));
+    }
+  });
+  return () => { active = false; };
+}
+
 export function useImage(
   photo: Photo,
   requestedOp: number,
   args: number[],
   error: (s: string) => void,
+  paused = false,
 ) {
   const [frame, set] = useState({ url: "", path: "" });
   const [pending, wait] = useState(true);
@@ -85,6 +112,7 @@ export function useImage(
       ? 7
       : requestedOp;
   useEffect(() => {
+    if (paused) return;
     let active = true;
     setFull(undefined);
     wait(true);
@@ -119,7 +147,7 @@ export function useImage(
       active = false;
       clearTimeout(timer);
     };
-  }, [op, id, photo.path]);
+  }, [op, id, photo.path, paused]);
   useEffect(
     () => () => {
       if (frame.url) URL.revokeObjectURL(frame.url);

@@ -42,6 +42,31 @@ fn main() {
     let mut config = cmake::Config::new(root.join("core"));
     config.profile("Release");
     if windows {
+        let ort = root.join(".deps/onnxruntime-win-x64-1.22.0");
+        config.define("STUDIO_ORT", &ort);
+        println!("cargo:rustc-link-search=native={}/lib", ort.display());
+        println!("cargo:rustc-link-lib=onnxruntime");
+        let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        let target = out.ancestors().nth(3).unwrap();
+        for dir in [target.to_owned(), target.join("deps")] {
+            std::fs::create_dir_all(&dir).unwrap();
+            for (file, name) in [
+                (ort.join("lib/onnxruntime.dll"), "onnxruntime.dll"),
+                (root.join("core/models/ccmnet.onnx"), "ccmnet.onnx"),
+                (root.join("core/models/zeroec.onnx"), "zeroec.onnx"),
+                (root.join("core/models/ZeroEC-LICENSE.txt"), "ZeroEC-LICENSE.txt"),
+                (ort.join("LICENSE"), "onnxruntime-LICENSE.txt"),
+                (ort.join("ThirdPartyNotices.txt"), "ThirdPartyNotices.txt"),
+                (root.join("core/models/README.md"), "models.md"),
+            ] {
+                let dest = dir.join(name);
+                if std::fs::read(&dest).ok() != std::fs::read(&file).ok() || !dest.exists() {
+                    std::fs::copy(&file, dest).unwrap_or_else(|err| {
+                        panic!("Cannot stage {} ({err}). Run build-deps.ps1 first.", file.display())
+                    });
+                }
+            }
+        }
         config.define("CMAKE_PREFIX_PATH", cv.display().to_string());
     } else {
         config.define("CMAKE_PREFIX_PATH", format!("{};{}", cv.display(), brew));
