@@ -63,6 +63,8 @@ static Frame decode(const char *path, bool small) {
   p.user_qual = 0;
   p.highlight = 1;
   check(raw.unpack());
+  // Half-size processing clears filters during interpolation.
+  const bool bayer = d.idata.filters > 1000 && d.idata.colors == 3;
   check(raw.dcraw_process());
   Frame f;
   const float ev = d.color.dng_levels.baseline_exposure;
@@ -77,6 +79,39 @@ static Frame decode(const char *path, bool small) {
     throw runtime_error("不支持的 RAW 通道或尺寸");
   Mat linear(h, w, CV_16UC3);
   check(raw.copy_mem_image(linear.data, linear.step, 0));
+  // highlight=1 normalizes WB gains to the largest gain. Green can hit
+  // sensor white well below 65535 in this white-balanced buffer.
+  const float greenWhite = d.color.pre_mul[1] * 65535.f;
+  const float redWhite = d.color.pre_mul[0] * 65535.f;
+  const float blueWhite = d.color.pre_mul[2] * 65535.f;
+  if (bayer && greenWhite > 0 && greenWhite < min(redWhite, blueWhite)) {
+    parallel_for_(Range(0, h), [&](const Range &rows) {
+      for (int y = rows.start; y < rows.end; ++y) {
+        auto row = linear.ptr<Vec3w>(y);
+        for (int x = 0; x < w; ++x) {
+          auto &v = row[x];
+          if (v[1] < .98f * greenWhite)
+            continue;
+          // Require both other channels to support a bright highlight.
+          float excess = min(v[0], v[2]) / greenWhite - 1.f;
+          if (excess <= 0)
+            continue;
+          float weight = clamp((v[1] / greenWhite - .98f) * 50, 0.f, 1.f) *
+                         clamp(excess * 50, 0.f, 1.f);
+          // A second clipped channel biases the mean. Fade towards
+          // neutral using the brighter signal as the remaining estimate.
+          float second = max(v[0] / redWhite, v[2] / blueWhite);
+          float multi = clamp((second - .9f) * 10, 0.f, 1.f);
+          float mean = .5f * (v[0] + v[2]);
+          float target = mean + multi * (max(v[0], v[2]) - mean);
+          float neutral = weight * max(multi, clamp(excess * 3, 0.f, 1.f));
+          v[1] = saturate_cast<ushort>(v[1] + weight * (target - v[1]));
+          for (int c : {0, 2})
+            v[c] = saturate_cast<ushort>(v[c] + neutral * (target - v[c]));
+        }
+      }
+    });
+  }
   raw.recycle();
   if (small && max(w, h) > 1600) {
     double scale = 1600. / max(w, h);

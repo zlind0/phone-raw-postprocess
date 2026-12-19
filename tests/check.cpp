@@ -46,6 +46,10 @@ string run(int op, const char *path, vector<float> p = {}) {
 int main(int argc, char **argv) {
   vector<float> base = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                         1, 1, 1, 0, 0, 0, 1, 0, 0, 0, 1};
+  if (getenv("HDR75")) {
+    base.resize(26);
+    base[23] = 75;
+  }
   int fail = 0;
   auto args = arguments(argc, argv);
   for (size_t i = 0; i < args.size(); i++)
