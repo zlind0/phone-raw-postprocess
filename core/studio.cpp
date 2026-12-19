@@ -276,7 +276,8 @@ static void adjustColor(float *c, float saturation, float vibrance) {
   for (int k = 0; k < 3; k++)
     c[k] = luma + (c[k] - luma) * factor;
 }
-static Mat render(const Frame &f, const float *a, size_t count, int options) {
+static Mat render(const Frame &f, const float *a, size_t count, int options,
+                  float compression, float contrast) {
   color::Correction matrix(f.rgb, a, count);
   bool baseline = options & dng::Baseline;
   if ((options & dng::Normalize) && f.wbWhite > 0)
@@ -284,7 +285,7 @@ static Mat render(const Frame &f, const float *a, size_t count, int options) {
   if (baseline)
     matrix.linear *= exp2f(f.baseline);
   Mat guide = toneGuide(f, matrix, a[23] / 100, a[24] / 100, a[25] / 100,
-                        !baseline);
+                        compression, contrast);
   bool profileCurve = (options & dng::Curve) && !f.profile.curve.empty();
   float saturation = a[26] * .01f, vibrance = a[27] * .01f;
   Mat out(f.pixels.size(), CV_8UC3);
@@ -385,6 +386,15 @@ extern "C" int studio(int op, const char *path, const float *a, size_t n,
     if (image.empty()) {
       shared_ptr<const Frame> small;
       int options = 0;
+      float compression = 4, contrast = 50;
+      if (n == color::args + 3) {
+        compression = a[n - 2];
+        contrast = a[n - 1];
+        if (!(compression >= 1 && compression <= 16 &&
+              contrast >= 0 && contrast <= 100))
+          throw runtime_error("无效的 HDR+ 参数");
+        n -= 2;
+      }
       if ((op == 2 || op == 3 || op == 6 || op == 7) && n == color::args + 1) {
         float mask = a[color::args];
         if (!(mask >= 0 && mask <= 31) || mask != int(mask))
@@ -427,7 +437,7 @@ extern "C" int studio(int op, const char *path, const float *a, size_t n,
         a = normalized;
       } else if (n != color::args)
         throw runtime_error("参数错误");
-      image = render(f, a, color::args, options);
+      image = render(f, a, color::args, options, compression, contrast);
       if (op == 6) {
         text(level(image));
         return 0;

@@ -60,6 +60,28 @@ int main(int argc, char **argv) {
     try {
       const char *path = args[i].c_str();
       cout << path << " " << run(0, path) << endl;
+      if (getenv("CHECK_HDR")) {
+        base.resize(28);
+        base.insert(base.end(), {1, 1, 1, 31, 4, 50});
+        auto preview = [&](float strength, float ratio, float contrast) {
+          auto p = base;
+          p[23] = strength;
+          p[32] = ratio;
+          p[33] = contrast;
+          return run(2, path, p);
+        };
+        auto off = preview(0, 4, 50);
+        auto on = preview(75, 4, 50);
+        if (on == off || preview(75, 1, 50) != off ||
+            preview(75, 16, 50) == on || preview(75, 4, 0) == on ||
+            preview(0, 16, 100) != off)
+          throw runtime_error("HDR+ slider check failed");
+        base[23] = 75;
+        auto legacy = base;
+        legacy.resize(32);
+        if (run(2, path, legacy) != on)
+          throw runtime_error("HDR+ legacy defaults differ");
+      }
       auto stem = to_string(i + 1);
       ofstream(stem + "-thumb.jpg", ios::binary) << run(1, path);
       ofstream(stem + ".jpg", ios::binary) << run(2, path, base);

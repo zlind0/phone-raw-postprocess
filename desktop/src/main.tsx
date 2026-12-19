@@ -19,6 +19,7 @@ import {
   ImagePlus,
   LoaderCircle,
   Sun,
+  Layers,
   Palette,
   Focus,
   Maximize2,
@@ -60,14 +61,16 @@ const labels = [
   "",
   "旋转微调",
   ...Array(4).fill(""),
-  "HDR → SDR",
+  "HDR 强度",
   "清晰度",
   "去朦胧",
   "饱和度",
   "自然饱和度",
+  "动态范围压缩",
+  "局部对比度",
 ];
 const rawControls = [
-  ["DNG 基准曝光", "按原片记录的正负 EV 调整曝光，关闭后沿用旧版 HDR 提亮"],
+  ["DNG 基准曝光", "按原片记录的正负 EV 调整曝光"],
   ["相机色调曲线", "使用 DNG 内嵌曲线调整亮度，无曲线时保留原有色调"],
   ["白平衡增益归一化", "根据白平衡增益计算基础曝光，关闭后固定为 +1.25 EV"],
   ["高质量去马赛克", "使用 AHD，首次预览较慢。关闭后使用双线性插值"],
@@ -140,16 +143,16 @@ function Slider({
   v: number;
   set: (n: number) => void;
 }) {
-  const max = i === 0 ? 4 : i === 9 ? 15 : 100,
-    min = i === 7 || i === 14 ? 0 : -max;
+  const max = i === 0 ? 4 : i === 9 ? 15 : i === 19 ? 16 : 100,
+    min = i === 19 ? 1 : i === 7 || i === 14 || i === 20 ? 0 : -max;
   return (
-    <label className={"slider s" + i} onDoubleClick={() => set(0)}>
+    <label className={"slider s" + i} onDoubleClick={() => set(i >= 19 ? defaults[i] : 0)}>
       <span>
         {labels[i]}
         <b>
-          {v > 0 ? "+" : ""}
+          {v > 0 && min < 0 ? "+" : ""}
           {v.toFixed(i === 0 ? 2 : i === 9 ? 1 : 0)}
-          {i === 0 ? " EV" : i === 9 ? "°" : ""}
+          {i === 0 ? " EV" : i === 9 ? "°" : i === 19 ? "×" : ""}
         </b>
       </span>
       <input
@@ -185,7 +188,7 @@ function Editor({
     [busy, wait] = useState(false);
   const v =
     edit.values.length < defaults.length
-      ? [...edit.values, ...Array(defaults.length - edit.values.length).fill(0)]
+      ? [...edit.values, ...chartDefaults.slice(edit.values.length)]
       : edit.values,
     enabled =
       profile?.version === 5 &&
@@ -380,7 +383,12 @@ function Editor({
             <Sun />
             光线
           </h4>
-          {sliders(0, 14, 3, 4, 5, 6)}
+          {sliders(0, 3, 4, 5, 6)}
+          <h4>
+            <Layers />
+            HDR+
+          </h4>
+          {sliders(14, 19, 20)}
           <h4>
             <Palette />
             白平衡

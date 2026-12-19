@@ -3,7 +3,7 @@ import { useState, useEffect } from "react";
 
 export const identity = [1, 0, 0, 0, 1, 0, 0, 0, 1];
 export const bounds = [0, 0, 1, 1];
-export const defaults = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ...bounds, 75, 0, 0, 0, 0];
+export const defaults = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ...bounds, 75, 0, 0, 0, 0, 4, 50];
 export const initialQuad = [0.1, 0.1, 0.9, 0.1, 0.9, 0.9, 0.1, 0.9];
 export type Photo = {
   path: string;
@@ -201,7 +201,7 @@ export function useThumb(
   return { url: frame.path === photo.path ? frame.url : "", pending };
 }
 
-export const chartDefaults = [...defaults.slice(0, 14), 0, 0, 0, 0, 0];
+export const chartDefaults = [...defaults.slice(0, 14), 0, ...defaults.slice(15)];
 export function renderArgs(
   values: number[],
   profile?: Profile,
@@ -216,9 +216,9 @@ export function renderArgs(
   const args = [
     ...values.slice(0, 14),
     ...(v5 && apply ? profile.matrix! : identity),
-    ...values.slice(14),
+    ...values.slice(14, 19),
   ];
   // Legacy profiles are ignored instead of silently falling back to V3/V4.
-  args.push(...(v5 && useNeutral ? profile.neutral! : [1, 1, 1]), rawOptions);
+  args.push(...(v5 && useNeutral ? profile.neutral! : [1, 1, 1]), rawOptions, values[19] ?? 4, values[20] ?? 50);
   return args;
 }

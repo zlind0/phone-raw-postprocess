@@ -14,4 +14,4 @@ std::string detect(const Frame &);
 std::string fit(const Frame &, const float *);
 
 cv::Mat toneGuide(const Frame &, const color::Correction &, float, float,
-                  float, bool);
+                  float, float, float);
