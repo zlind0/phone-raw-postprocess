@@ -297,6 +297,16 @@ p {
   display: flex;
   padding: 26px;
 }
+.viewer {
+  overflow: hidden;
+  overflow-anchor: none;
+  touch-action: none;
+}
+.viewer .stage {
+  cursor: grab;
+  user-select: none;
+}
+.viewer .stage:active { cursor: grabbing; }
 .stage {
   position: relative;
   flex: none;
@@ -372,7 +382,7 @@ footer button {
   height: 30px;
 }
 aside {
-  padding: 20px 22px 32px;
+  padding: 14px 16px 22px;
   background: #1b1c20;
   border-left: 1px solid var(--line);
   overflow: auto;
@@ -386,8 +396,8 @@ h3 {
   font-size: 16px;
 }
 h4 {
-  margin: 20px 0 13px;
-  padding-top: 20px;
+  margin: 12px 0 8px;
+  padding-top: 12px;
   border-top: 1px solid var(--line);
   font-size: 14px;
 }
@@ -418,9 +428,12 @@ small {
   margin-top: 10px;
 }
 .slider {
-  display: block;
+  display: grid;
+  grid-template-columns: 122px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
   font-size: 13px;
-  margin: 12px 0;
+  margin: 3px 0;
   color: #d4d5da;
 }
 .slider b {
@@ -433,8 +446,9 @@ small {
   appearance: none;
   display: block;
   width: 100%;
-  margin: 8px 0 0;
-  height: 10px;
+  min-width: 0;
+  margin: 0;
+  height: 22px;
   background: linear-gradient(#51535a, #51535a) center/100% 3px no-repeat;
 }
 .slider input::-webkit-slider-thumb {
@@ -528,4 +542,19 @@ dialog button {
 }
 .manage {
   color: #c1c3ca;
+}
+
+.raw-options summary {
+  cursor: pointer;
+}
+.raw-options summary small {
+  display: inline;
+  float: right;
+  margin: 0;
+  color: var(--orange);
+}
+.raw-options label,
+.raw-options .row {
+  margin-top: 12px;
+  font-size: 13px;
 }

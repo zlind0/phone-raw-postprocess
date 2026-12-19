@@ -30,6 +30,7 @@ export type Edit = {
   values: number[];
   enabled?: boolean;
   useNeutral?: boolean;
+  rawOptions?: number;
 };
 export function useSaved<T>(name: string, initial: T) {
   const [value, set] = useState<T>(
@@ -70,20 +71,28 @@ export async function describe(path: string): Promise<Photo> {
 let queue = Promise.resolve();
 export function useImage(
   photo: Photo,
-  op: number,
+  requestedOp: number,
   args: number[],
   error: (s: string) => void,
 ) {
   const [frame, set] = useState({ url: "", path: "" });
   const [pending, wait] = useState(true);
   const id = JSON.stringify(args);
+  // A full-size render also satisfies fit-to-window, even while decoding.
+  const [full, setFull] = useState<{ path: string; id: string }>();
+  const op =
+    requestedOp === 2 && full?.path === photo.path && full.id === id
+      ? 7
+      : requestedOp;
   useEffect(() => {
     let active = true;
+    setFull(undefined);
     wait(true);
     const timer = setTimeout(
       () => {
         const task = async () => {
           if (!active) return;
+            if (op === 7) setFull({ path: photo.path, id });
           try {
             const bytes = await call(op, photo.path, JSON.parse(id));
             if (active)
@@ -94,7 +103,10 @@ export function useImage(
                 path: photo.path,
               });
           } catch (e) {
-            if (active) error(String(e));
+              if (active) {
+                setFull(undefined);
+                error(String(e));
+              }
           } finally {
             if (active) wait(false);
           }
@@ -195,6 +207,7 @@ export function renderArgs(
   profile?: Profile,
   useNeutral = false,
   apply = true,
+  rawOptions = 0,
 ) {
   const v5 =
     profile?.version === 5 &&
@@ -206,7 +219,6 @@ export function renderArgs(
     ...values.slice(14),
   ];
   // Legacy profiles are ignored instead of silently falling back to V3/V4.
-  if (v5)
-    args.push(...(useNeutral ? profile.neutral! : [1, 1, 1]));
+  args.push(...(v5 && useNeutral ? profile.neutral! : [1, 1, 1]), rawOptions);
   return args;
 }

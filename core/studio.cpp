@@ -49,8 +49,10 @@ static string metadata(const char *path) {
       << (s.flip & 4 ? s.width : s.height) << '\t' << d.other.aperture;
   return out.str();
 }
-static Frame decode(const char *path, bool small) {
+static Frame decode(const char *path, bool small, int options) {
+  Frame f;
   LibRaw raw;
+  raw.set_exifparser_handler(dng::Profile::read, &f.profile);
   check(openRaw(raw, path));
   auto &d = raw.imgdata;
   auto &p = d.params;
@@ -59,14 +61,17 @@ static Frame decode(const char *path, bool small) {
   p.output_bps = 16;
   p.gamm[0] = p.gamm[1] = 1;
   p.output_color = 0;
-  p.half_size = small;
-  p.user_qual = 0;
+  bool ahd = options & dng::AHD;
+  p.half_size = small && !ahd;
+  p.user_qual = ahd ? 3 : 0;
+  int flip = d.sizes.flip;
+  bool warp = (options & dng::Lens) && !f.profile.warps.empty();
+  if (warp) p.user_flip = 0;
   p.highlight = 1;
   check(raw.unpack());
   // Half-size processing clears filters during interpolation.
   const bool bayer = d.idata.filters > 1000 && d.idata.colors == 3;
   check(raw.dcraw_process());
-  Frame f;
   const float ev = d.color.dng_levels.baseline_exposure;
   if (std::isfinite(ev) && std::abs(ev) < 10)
     f.baseline = ev;
@@ -112,7 +117,15 @@ static Frame decode(const char *path, bool small) {
       }
     });
   }
+  if (bayer && greenWhite > 0)
+    f.wbWhite = min({greenWhite, redWhite, blueWhite}) / 65535.f;
   raw.recycle();
+  if (warp) {
+    f.profile.correct(linear);
+    if (flip & 2) cv::flip(linear, linear, 0);
+    if (flip & 1) cv::flip(linear, linear, 1);
+    if (flip & 4) transpose(linear, linear);
+  }
   if (small && max(w, h) > 1600) {
     double scale = 1600. / max(w, h);
     resize(linear, linear, {}, scale, scale, INTER_AREA);
@@ -233,17 +246,21 @@ color::Correction::Correction(const Matx33f &rgb, const float *a,
 }
 // Keep one decoded preview frame shared across requests, while allowing
 // embedded-thumbnail extraction and independent renders to run concurrently.
-static shared_ptr<const Frame> cachedFrame(const char *path) {
+static shared_ptr<const Frame> cachedFrame(const char *path, int options) {
   struct Cache {
     mutex lock;
     string path;
+    int mode = 0;
     shared_ptr<const Frame> frame;
   };
   static Cache cache;
   lock_guard<mutex> guard(cache.lock);
-  if (cache.path != path || !cache.frame) {
+  int mode = options & (dng::AHD | dng::Lens);
+  if (cache.path != path || cache.mode != mode || !cache.frame) {
+    auto fresh = make_shared<Frame>(decode(path, true, mode));
+    cache.mode = mode;
     cache.path = path;
-    cache.frame = make_shared<Frame>(decode(path, true));
+    cache.frame = std::move(fresh);
   }
   return cache.frame;
 }
@@ -259,9 +276,16 @@ static void adjustColor(float *c, float saturation, float vibrance) {
   for (int k = 0; k < 3; k++)
     c[k] = luma + (c[k] - luma) * factor;
 }
-static Mat render(const Frame &f, const float *a, size_t count) {
+static Mat render(const Frame &f, const float *a, size_t count, int options) {
   color::Correction matrix(f.rgb, a, count);
-  Mat guide = toneGuide(f, matrix, a[23] / 100, a[24] / 100, a[25] / 100);
+  bool baseline = options & dng::Baseline;
+  if ((options & dng::Normalize) && f.wbWhite > 0)
+    matrix.linear *= exp2f(-1.25f) / f.wbWhite;
+  if (baseline)
+    matrix.linear *= exp2f(f.baseline);
+  Mat guide = toneGuide(f, matrix, a[23] / 100, a[24] / 100, a[25] / 100,
+                        !baseline);
+  bool profileCurve = (options & dng::Curve) && !f.profile.curve.empty();
   float saturation = a[26] * .01f, vibrance = a[27] * .01f;
   Mat out(f.pixels.size(), CV_8UC3);
   // Sample the same luminance curve for interactive and full-resolution output.
@@ -272,7 +296,7 @@ static Mat render(const Frame &f, const float *a, size_t count) {
     float y = x * exp2f(.018f * (a[3] * h * h + a[4] * s) + .012f * a[5] * h);
     y += a[6] * .00055f * s * s;
     y = color::shoulder(y);
-    curve[i] = max(0.f, y);
+    curve[i] = profileCurve ? f.profile.map(max(0.f, y)) : max(0.f, y);
   }
   static const auto lut = [] {
     vector<uchar> t(65536);
@@ -360,11 +384,19 @@ extern "C" int studio(int op, const char *path, const float *a, size_t n,
     }
     if (image.empty()) {
       shared_ptr<const Frame> small;
+      int options = 0;
+      if ((op == 2 || op == 3 || op == 6 || op == 7) && n == color::args + 1) {
+        float mask = a[color::args];
+        if (!(mask >= 0 && mask <= 31) || mask != int(mask))
+          throw runtime_error("无效的 RAW 选项");
+        options = int(mask);
+        --n;
+      }
       Frame full;
       if (op == 3 || op == 7)
-        full = decode(path, false);
+        full = decode(path, false, options);
       else
-        small = cachedFrame(path);
+        small = cachedFrame(path, options);
       const Frame &f = small ? *small : full;
       if (op == 4) {
         text(detect(f));
@@ -395,7 +427,7 @@ extern "C" int studio(int op, const char *path, const float *a, size_t n,
         a = normalized;
       } else if (n != color::args)
         throw runtime_error("参数错误");
-      image = render(f, a, color::args);
+      image = render(f, a, color::args, options);
       if (op == 6) {
         text(level(image));
         return 0;

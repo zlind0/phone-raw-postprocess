@@ -50,6 +50,10 @@ int main(int argc, char **argv) {
     base.resize(26);
     base[23] = 75;
   }
+  if (auto mask = getenv("RAW_OPTIONS")) {
+    base.resize(28);
+    base.insert(base.end(), {1, 1, 1, std::stof(mask)});
+  }
   int fail = 0;
   auto args = arguments(argc, argv);
   for (size_t i = 0; i < args.size(); i++)

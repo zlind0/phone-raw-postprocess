@@ -22,7 +22,7 @@ static Mat baseLayer(const Mat &ev, int radius, float regularization) {
 // One low-resolution guide for both preview and full-size output. Each pixel
 // stores a linear gain and an achromatic atmospheric veil in scene RGB.
 Mat toneGuide(const Frame &f, const color::Correction &matrix, float mapping,
-              float clarity, float haze) {
+              float clarity, float haze, bool legacyLift) {
   if (mapping == 0 && clarity == 0 && haze == 0)
     return {};
   double scale = std::min(1., 960. / std::max(f.pixels.rows, f.pixels.cols));
@@ -53,7 +53,7 @@ Mat toneGuide(const Frame &f, const color::Correction &matrix, float mapping,
         float base = broad.at<float>(y, x);
         // Positive BaselineExposure recovers intentionally dark captures.
         // Compress the base around middle grey while keeping local detail.
-        float lift = std::clamp(f.baseline, 0.f, 3.f);
+        float lift = legacyLift ? std::clamp(f.baseline, 0.f, 3.f) : 0.f;
         float stops = base + lift;
         float compression = stops < 0 ? .33f : .40f;
         gainEV =

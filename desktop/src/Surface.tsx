@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from "react";
+import { useLayoutEffect, useState, useRef, useEffect } from "react";
 import type { PointerEvent } from "react";
 
 // Unit square to quadrilateral homography. Matches the native sampler.
@@ -23,12 +23,13 @@ function project(q: number[], u: number, v: number) {
 const clamp = (v: number, min = 0, max = 1) => Math.min(max, Math.max(min, v));
 type Props = {
   url: string;
-  zoom?: boolean;
+  zoom?: number | "native";
+  onZoom?: (value: number) => void;
   quad?: number[];
   crop?: number[];
   change?: (v: number[]) => void;
 };
-export function Surface({ url, zoom, quad, crop, change }: Props) {
+export function Surface({ url, zoom = 1, onZoom, quad, crop, change }: Props) {
   const box = useRef<HTMLDivElement>(null),
     stage = useRef<HTMLDivElement>(null);
   const [space, resize] = useState([1, 1]),
@@ -46,12 +47,59 @@ export function Surface({ url, zoom, quad, crop, change }: Props) {
     y: number;
     from: number[];
   } | null>(null);
-  const scale = zoom ? 1 : Math.min(...space.map((n, i) => n / img[i]));
+  const fit = Math.min(...space.map((n, i) => n / img[i]));
+  const scale = zoom === "native" ? 1 : fit * zoom;
+  const anchor = useRef<{ u: number; v: number; x: number; y: number } | null>(
+    null,
+  );
+  useLayoutEffect(() => {
+    const el = box.current!;
+    const a = anchor.current;
+    if (a) {
+      const rect = stage.current!.getBoundingClientRect();
+      el.scrollLeft += rect.left + a.u * rect.width - a.x;
+      el.scrollTop += rect.top + a.v * rect.height - a.y;
+      anchor.current = null;
+    } else if (zoom === "native") {
+      el.scrollLeft = (el.scrollWidth - el.clientWidth) / 2;
+      el.scrollTop = (el.scrollHeight - el.clientHeight) / 2;
+    }
+  }, [zoom, space[0], space[1], img[0], img[1]]);
+  useLayoutEffect(() => {
+    if (!onZoom || !url || !fit) return;
+    const el = box.current!;
+    function wheel(e: WheelEvent) {
+      e.preventDefault();
+      if (drag.current || !e.deltaY) return;
+      const rect = stage.current!.getBoundingClientRect();
+      const delta = e.deltaY * (e.deltaMode ? 16 : 1);
+      const next = clamp(
+        (scale / fit) * Math.exp(-delta * 0.002),
+        1,
+        Math.max(16, 4 / fit),
+      );
+      if (next === zoom) return;
+      anchor.current = {
+        u: clamp((e.clientX - rect.left) / rect.width),
+        v: clamp((e.clientY - rect.top) / rect.height),
+        x: e.clientX,
+        y: e.clientY,
+      };
+      onZoom!(next);
+    }
+    el.addEventListener("wheel", wheel, { passive: false });
+    return () => el.removeEventListener("wheel", wheel);
+  }, [onZoom, url, scale, fit, zoom]);
   const [x, y, w, h] = crop ?? [0, 0, 1, 1];
   const corners = quad ?? [x, y, x + w, y, x + w, y + h, x, y + h];
   function move(e: PointerEvent) {
     if (!drag.current) return;
     const { index: i, x: px, y: py, from } = drag.current;
+    if (i === -2) {
+      box.current!.scrollLeft = from[0] + px - e.clientX;
+      box.current!.scrollTop = from[1] + py - e.clientY;
+      return;
+    }
     const dx = (e.clientX - px) / stage.current!.clientWidth,
       dy = (e.clientY - py) / stage.current!.clientHeight;
     if (i === -1) {
@@ -82,11 +130,22 @@ export function Surface({ url, zoom, quad, crop, change }: Props) {
     drag.current = { index, x: e.clientX, y: e.clientY, from: corners };
   }
   return (
-    <div className="surface" ref={box}>
+    <div className={onZoom ? "surface viewer" : "surface"} ref={box}>
       <div
         className="stage"
         style={{ width: img[0] * scale, height: img[1] * scale }}
         ref={stage}
+        onPointerDown={(e) => {
+          if (!onZoom || e.button !== 0 || !url) return;
+          e.currentTarget.setPointerCapture(e.pointerId);
+          const el = box.current!;
+          drag.current = {
+            index: -2,
+            x: e.clientX,
+            y: e.clientY,
+            from: [el.scrollLeft, el.scrollTop],
+          };
+        }}
         onPointerMove={move}
         onLostPointerCapture={() => (drag.current = null)}
       >

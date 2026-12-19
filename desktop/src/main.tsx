@@ -66,6 +66,14 @@ const labels = [
   "饱和度",
   "自然饱和度",
 ];
+const rawControls = [
+  ["DNG 基准曝光", "按原片记录的正负 EV 调整曝光，关闭后沿用旧版 HDR 提亮"],
+  ["相机色调曲线", "使用 DNG 内嵌曲线调整亮度，无曲线时保留原有色调"],
+  ["白平衡增益归一化", "根据白平衡增益计算基础曝光，关闭后固定为 +1.25 EV"],
+  ["高质量去马赛克", "使用 AHD，首次预览较慢。关闭后使用双线性插值"],
+  ["DNG 镜头畸变校正", "应用单平面 WarpRectilinear 指令，无有效形变时保持原图"],
+];
+const allRaw = (1 << rawControls.length) - 1;
 const clean = [...defaults.slice(0, 14), ...identity];
 type Message = (s: string) => void;
 // One observer for every tile keeps large libraries cheap to mount.
@@ -172,7 +180,7 @@ function Editor({
   back: () => void;
 } & Props) {
   const [compare, show] = useState(false),
-    [zoom, enlarge] = useState(false),
+    [zoom, enlarge] = useState<number | "native">(1),
     [cropping, crop] = useState(false),
     [busy, wait] = useState(false);
   const v =
@@ -184,12 +192,13 @@ function Editor({
       (edit.enabled ?? profile.after < profile.before);
   const reference = profile?.version === 5 && profile.path === p.path;
   const useNeutral = edit.useNeutral ?? reference;
-  const args = renderArgs(v, profile, useNeutral, enabled);
+  const raw = edit.rawOptions ?? allRaw;
+  const args = renderArgs(v, profile, useNeutral, enabled, raw);
   const { url, pending } = useImage(
     p,
-    zoom ? 7 : 2,
+    zoom !== 1 ? 7 : 2,
     compare
-      ? [...defaults.slice(0, 8), ...v.slice(8, 14), ...identity]
+      ? renderArgs([...chartDefaults.slice(0, 8), ...v.slice(8, 14), ...chartDefaults.slice(14)], undefined, false, false, raw)
       : cropping
         ? [...args.slice(0, 10), ...bounds, ...args.slice(14)]
         : args,
@@ -266,7 +275,7 @@ function Editor({
         <section className="canvas">
           <Surface
             url={url}
-            zoom={zoom}
+            zoom={zoom} onZoom={cropping ? undefined : enlarge}
             crop={cropping ? v.slice(10, 14) : undefined}
             change={(rect) => update(10, ...rect)}
           />
@@ -282,9 +291,9 @@ function Editor({
             ) : compare ? (
               <span>原始显影</span>
             ) : null}
-            <button disabled={cropping} onClick={() => enlarge(!zoom)}>
+            <button disabled={cropping} onClick={() => enlarge(zoom === 1 ? "native" : 1)}>
               <Maximize2 />
-              {zoom ? "适应窗口" : "100%"}
+              {zoom !== 1 ? "适应窗口" : "100%"}
             </button>
           </footer>
         </section>
@@ -352,6 +361,21 @@ function Editor({
               <small className="warn">留出平均色差增大，建议关闭</small>
             )}
           </div>
+          <details className="profile raw-options">
+            <summary>RAW 显影 <small>{raw === allRaw ? "全部开启" : raw === 0 ? "旧版" : "自定义"}</small></summary>
+            <div className="row">
+              <button className="text" onClick={() => save({ ...edit, rawOptions: allRaw })}>全部开启</button>
+              <button className="text" onClick={() => save({ ...edit, rawOptions: 0 })}>切回旧版</button>
+            </div>
+            {rawControls.map(([label, hint], i) => (
+              <label key={label} title={hint}>
+                {label}
+                <input type="checkbox" checked={!!(raw & (1 << i))}
+                  onChange={() => save({ ...edit, rawOptions: raw ^ (1 << i) })} />
+              </label>
+            ))}
+            <small>仅应用原片中可用的校正数据。悬停查看说明。</small>
+          </details>
           <h4>
             <Sun />
             光线
@@ -380,7 +404,7 @@ function Editor({
             <button
               className={cropping ? "primary" : ""}
               onClick={() => {
-                enlarge(false);
+                enlarge(1);
                 crop(!cropping);
               }}
             >
@@ -402,7 +426,7 @@ function Editor({
             <button
               onClick={async () => {
                 try {
-                  update(9, await info(6, p.path));
+                  update(9, await info(6, p.path, args));
                 } catch (e) {
                   msg(String(e));
                 }
@@ -652,9 +676,13 @@ function App() {
         ]);
       if (mode === "cards") {
         select(0);
+        galleryY.current = window.scrollY;
         batch(items);
       }
-      if (mode === "photo") open(items[0]);
+      if (mode === "photo") {
+        if (filter && items[0].mm !== filter) filterBy("");
+        enter(items[0]);
+      }
     } catch (e) {
       msg(String(e));
     } finally {
@@ -671,6 +699,42 @@ function App() {
   const editKey = (active?.path ?? "") + (isReference ? "#reference-v5" : "");
   const card = cards[index],
     filtered = photos.filter((p) => !filter || p.mm === filter);
+  const galleryY = useRef(0);
+  function enter(photo: Photo) {
+    galleryY.current = window.scrollY;
+    open(photo);
+  }
+  React.useLayoutEffect(() => {
+    window.scrollTo(0, active || card ? 0 : galleryY.current);
+  }, [active, card]);
+  useEffect(() => {
+    if (!active && !card) return;
+    function navigate(e: KeyboardEvent) {
+      if (
+        e.defaultPrevented ||
+        e.altKey ||
+        e.ctrlKey ||
+        e.metaKey ||
+        e.shiftKey ||
+        (e.target instanceof HTMLElement &&
+          (e.target.isContentEditable ||
+            e.target.closest("input, textarea, select, .point, [role=slider]")))
+      )
+        return;
+      const step = e.key === "ArrowLeft" ? -1 : e.key === "ArrowRight" ? 1 : 0;
+      if (!step) return;
+      e.preventDefault();
+      if (card) {
+        if (cards[index + step]) select(index + step);
+      } else {
+        const current = filtered.findIndex((p) => p.path === active?.path);
+        if (current >= 0 && filtered[current + step])
+          open(filtered[current + step]);
+      }
+    }
+    window.addEventListener("keydown", navigate);
+    return () => window.removeEventListener("keydown", navigate);
+  }, [active, card, cards, index, filtered]);
   const close = () => batch([]);
   return (
     <>
@@ -795,7 +859,7 @@ function App() {
             </div>
             <div className="gallery">
               {filtered.map((p) => (
-                <button className="tile" key={p.path} onClick={() => open(p)}>
+                <button className="tile" key={p.path} onClick={() => enter(p)}>
                   <div className="photo">
                     <Thumb p={p} onError={msg} profile={profiles[p.key]} />
                     <em>DNG</em>

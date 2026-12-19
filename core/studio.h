@@ -16,6 +16,9 @@ extern "C" {
 // gains after the 28 base values (31 floats total); the 3x3 slot carries the
 // fitted correction matrix. Legacy 29-float V5 inputs with 26 base values are
 // accepted with zero saturation and vibrance.
+// Desktop adds a 32nd float to the 31-value layout for ops 2/3/6/7.
+// Mask bits 1/2/4/8/16 enable signed baseline, profile curve, WB
+// normalization, AHD and single-plane WarpRectilinear. Legacy calls use 0.
 int studio(int op, const char *path, const float *args, size_t count,
            void (*receive)(void *, const void *, size_t), void *context);
 #ifdef __cplusplus
