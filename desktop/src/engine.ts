@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 
 export const identity = [1, 0, 0, 0, 1, 0, 0, 0, 1];
 export const bounds = [0, 0, 1, 1];
@@ -101,60 +101,82 @@ export function useImage(
   args: number[],
   error: (s: string) => void,
   paused = false,
+  interactive = false,
 ) {
-  const [frame, set] = useState({ url: "", path: "" });
+  const [frame, set] = useState({ url: "", path: "", id: "" });
   const [pending, wait] = useState(true);
   const id = JSON.stringify(args);
-  // A full-size render also satisfies fit-to-window, even while decoding.
+  const current = frame.path === photo.path;
   const [full, setFull] = useState<{ path: string; id: string }>();
-  const op =
-    requestedOp === 2 && full?.path === photo.path && full.id === id
-      ? 7
-      : requestedOp;
+  const op = requestedOp === 2 && full?.path === photo.path && full.id === id
+    ? 7 : requestedOp;
+  const base: number[] | undefined = interactive && current && frame.id && frame.id !== id
+    ? JSON.parse(frame.id) : undefined;
+  // A display-space approximation is valid only for the same geometry and profile.
+  const delta = base && args.length === base.length &&
+    args.every((v, i) => (i < 8 || (i >= 23 && i <= 27) || i >= 32) || v === base[i])
+    ? args.map((v, i) => v - base[i]) : undefined;
+  const gpuReady = useRef(false);
+  const lastStart = useRef(0);
+  const ready = useRef("");
+  const path = photo.path;
+  useEffect(() => {
+    if (!interactive) return;
+    let active = true;
+    ready.current = "";
+    // Independent of the analysis queue. Never replace a finished RAW frame.
+    void call(9, path).then(bytes => {
+      if (active && bytes.byteLength && ready.current !== path)
+        set({ url: jpegUrl(bytes), path, id: "" });
+    }).catch(() => {}); // Embedded previews are optional.
+    return () => { active = false; };
+  }, [path, interactive]);
+
   useEffect(() => {
     if (paused) return;
     let active = true;
-    setFull(undefined);
     wait(true);
-    const timer = setTimeout(
-      () => {
-        const task = async () => {
-          if (!active) return;
-            if (op === 7) setFull({ path: photo.path, id });
-          try {
-            const bytes = await call(op, photo.path, JSON.parse(id));
-            if (active)
-              set({
-                url: URL.createObjectURL(
-                  new Blob([bytes], { type: "image/jpeg" }),
-                ),
-                path: photo.path,
-              });
-          } catch (e) {
-              if (active) {
-                setFull(undefined);
-                error(String(e));
-              }
-          } finally {
-            if (active) wait(false);
+    // While the shader is presenting edits, defer native work until input settles.
+    const interval = op === 7 ? 120 : 32;
+    const delay = delta && gpuReady.current
+      ? 85
+      : Math.max(0, lastStart.current + interval - performance.now());
+    const timer = setTimeout(() => {
+      queue = queue.then(async () => {
+        if (!active) return;
+        lastStart.current = performance.now();
+        if (op === 7) setFull({ path, id });
+        else setFull(undefined);
+        try {
+          const bytes = await call(op, path, JSON.parse(id));
+          if (active) {
+            ready.current = path;
+            set({ url: jpegUrl(bytes), path, id });
           }
-        };
-        queue = queue.then(task);
-      },
-      op === 7 ? 350 : op === 2 ? 45 : 0,
-    );
+        } catch (e) {
+          if (active) {
+            setFull(undefined);
+            error(String(e));
+          }
+        } finally {
+          if (active) wait(false);
+        }
+      });
+    }, delay);
     return () => {
       active = false;
       clearTimeout(timer);
     };
-  }, [op, id, photo.path, paused]);
-  useEffect(
-    () => () => {
-      if (frame.url) URL.revokeObjectURL(frame.url);
-    },
-    [frame],
-  );
-  return { url: frame.path === photo.path ? frame.url : "", pending };
+  }, [op, id, path, paused]);
+  useEffect(() => () => {
+    if (frame.url) URL.revokeObjectURL(frame.url);
+  }, [frame]);
+
+  return { url: current ? frame.url : "", pending, delta, gpuReady };
+}
+
+function jpegUrl(bytes: ArrayBuffer) {
+  return URL.createObjectURL(new Blob([bytes], { type: "image/jpeg" }));
 }
 
 // Gallery thumbnails use a bounded worker queue instead of starting every

@@ -313,6 +313,7 @@ p {
   margin: auto;
 }
 .stage img,
+.stage canvas,
 .stage svg {
   position: absolute;
   inset: 0;

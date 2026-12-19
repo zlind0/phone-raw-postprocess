@@ -51,6 +51,12 @@ Windows 开发环境升级时需重新运行 `build-deps.ps1` 安装 ONNX Runtim
 
 ## Windows x64 构建
 
+升级旧版本后请重新运行 `build-deps.ps1`。脚本会用 OpenMP 重编 LibRaw，启用 libjpeg-turbo SIMD。找不到 NASM 时会下载并校验 NASM 2.16.03，放入项目的 `.deps` 目录。运行时需要 Microsoft Visual C++ x64 运行库（含 vcomp140.dll）。
+
+编辑器先显示相机内嵌 JPEG（如有），后台完成 RAW 显影后替换。支持 WebGL 2 的设备拖动调色滑块时会临时显示近似效果，停止后以原生渲染为准。GPU 不可用时自动走原生预览。放大后最多缓存一张全尺寸线性图，超过 768 MiB 的图跳过缓存。更改 AHD 或镜头校正设置后需要重新解码。
+
+使用 CMake 的 `STUDIO_TEST=ON` 构建 `check_raw` 后，在独立输出目录设置环境变量 `BENCH_RENDER=1`、`HDR75=1`、`RAW_OPTIONS=31` 并传入 DNG 路径，可测量内嵌预览、首次显影、重复渲染和滑块变化。加上 `BENCH_ZOOM=1` 可测量首次放大、缓存放大及缓存命中时的导出。计时不含前端显示和自动分析。
+
 安装 Visual Studio 的“使用 C++ 的桌面开发”工作负载、CMake、Rust MSVC 工具链和 Node.js 22.12+。在项目根目录打开 PowerShell，在同一个窗口依次运行以下命令。
 
 ```powershell

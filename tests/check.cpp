@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #endif
+#include <chrono>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -68,6 +69,40 @@ int main(int argc, char **argv) {
     try {
       const char *path = args[i].c_str();
       cout << path << " " << run(0, path) << endl;
+      if (getenv("BENCH_RENDER")) {
+        using clock = chrono::steady_clock;
+        using ms = chrono::duration<double, milli>;
+        auto measure = [&](const char *label, int op, int index, int repeats) {
+          auto args = base;
+          auto begin = clock::now();
+          size_t bytes = 0;
+          for (int n = 0; n < repeats; ++n) {
+            if (index >= 0) args.at(index) = (n + 1) * (index == 0 ? .05f : 1.f);
+            bytes = run(op, path, args).size();
+          }
+          cout << label << " " << ms(clock::now() - begin).count() / repeats
+               << " ms (" << bytes << " bytes)" << endl;
+        };
+        measure("Embedded", 9, -1, 1);
+        auto start = clock::now();
+        auto reference = run(2, path, base);
+        auto warm = clock::now();
+        for (int n = 0; n < 20; ++n)
+          if (run(2, path, base) != reference)
+            throw runtime_error("inconsistent preview");
+        auto end = clock::now();
+        cout << "First preview " << ms(warm - start).count()
+             << " ms, cached average " << ms(end - warm).count() / 20 << " ms" << endl;
+        measure("Highlights", 2, 3, 20);
+        measure("Exposure", 2, 0, 20);
+        if (run(2, path, base) != reference)
+          throw runtime_error("stale tone guide");
+        if (getenv("BENCH_ZOOM")) {
+          measure("First zoom", 7, -1, 1);
+          measure("Zoom highlights", 7, 3, 3);
+          measure("Export", 3, -1, 1);
+        }
+      }
       if (getenv("CHECK_HDR")) {
         base.resize(28);
         base.insert(base.end(), {1, 1, 1, 31, 4, 50});

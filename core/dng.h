@@ -93,8 +93,9 @@ struct Profile {
       double radius = std::hypot(std::max(cx, image.cols - cx),
                                  std::max(cy, image.rows - cy));
       cv::Mat dst(image.size(), image.type());
-      for (int top = 0; top < image.rows; top += 128) {
-        cv::Mat mapXY(std::min(128, image.rows - top), image.cols, CV_32FC2);
+      constexpr int stripHeight = 32;
+      auto correctStrip = [&](int top) {
+        cv::Mat mapXY(std::min(stripHeight, image.rows - top), image.cols, CV_32FC2);
         for (int y = 0; y < mapXY.rows; ++y) {
           auto row = mapXY.ptr<cv::Vec2f>(y);
           double v = (top + y + .5 - cy) / radius;
@@ -108,7 +109,12 @@ struct Profile {
         }
         cv::remap(image, dst.rowRange(top, top + mapXY.rows), mapXY, {},
                   cv::INTER_LINEAR, cv::BORDER_REPLICATE);
-      }
+      };
+      int strips = (image.rows + stripHeight - 1) / stripHeight;
+      cv::parallel_for_(cv::Range(0, strips), [&](const cv::Range &range) {
+        for (int i = range.start; i < range.end; ++i)
+          correctStrip(i * stripHeight);
+      });
       image = dst;
     }
   }

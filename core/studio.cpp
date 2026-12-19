@@ -12,6 +12,9 @@
 #endif
 #include <algorithm>
 #include <cmath>
+#ifndef __ANDROID__
+#include <filesystem>
+#endif
 #include <libraw/libraw.h>
 #include <memory>
 #include <mutex>
@@ -257,25 +260,42 @@ color::Correction::Correction(const Matx33f &rgb, const float *a,
   // the white-balanced camera channels before the camera matrix.
   linear = Matx33f(a + 14) * rgb * Matx33f::diag(scale);
 }
-// Keep one decoded preview frame shared across requests, while allowing
-// embedded-thumbnail extraction and independent renders to run concurrently.
-static shared_ptr<const Frame> cachedFrame(const char *path, int options) {
+// One preview and one zoom frame. Exports may reuse the zoom frame but
+// never pin a large buffer solely for a one-off export.
+static shared_ptr<const Frame> cachedFrame(const char *path, int options, int op) {
+  const bool preview = op != 3 && op != 7;
   struct Cache {
     mutex lock;
     string path;
     int mode = 0;
     shared_ptr<const Frame> frame;
+#ifndef __ANDROID__
+    filesystem::file_time_type modified{};
+#endif
   };
-  static Cache cache;
+  static Cache frames[2];
+  auto &cache = frames[preview];
   lock_guard<mutex> guard(cache.lock);
   int mode = options & (dng::AHD | dng::Lens);
-  if (cache.path != path || cache.mode != mode || !cache.frame) {
-    auto fresh = make_shared<Frame>(decode(path, true, mode));
-    cache.mode = mode;
+  bool stale = cache.path != path || cache.mode != mode || !cache.frame;
+#ifndef __ANDROID__
+  error_code ec;
+  auto modified = filesystem::last_write_time(filesystem::u8path(path), ec);
+  stale |= bool(ec) || cache.modified != modified;
+#endif
+  if (!stale) return cache.frame;
+  cache.frame.reset(); // Release the previous large buffer before decoding.
+  auto fresh = make_shared<Frame>(decode(path, preview, mode));
+  fresh->tone = make_shared<GuideCache>();
+  if (op != 3 && fresh->pixels.total() * fresh->pixels.elemSize() <= 768ull * 1024 * 1024) {
     cache.path = path;
-    cache.frame = std::move(fresh);
+    cache.mode = mode;
+#ifndef __ANDROID__
+    cache.modified = modified;
+#endif
+    cache.frame = fresh;
   }
-  return cache.frame;
+  return fresh;
 }
 // 经曝光与曲线映射后的线性 RGB。饱和度均匀缩放色度，自然饱和度主要作用于
 // 低饱和区域，避免已鲜艳的颜色进一步溢出；亮度保持不变。
@@ -329,8 +349,25 @@ static Mat render(const Frame &f, const float *a, size_t count, int options,
     matrix.linear *= exp2f(-1.25f) / f.wbWhite;
   if (baseline)
     matrix.linear *= exp2f(f.baseline);
-  Mat guide = toneGuide(f, matrix, a[23] / 100, a[24] / 100, a[25] / 100,
-                        compression, contrast);
+  Vec<float, 5> controls(a[23] / 100, a[24] / 100, a[25] / 100,
+                         compression, contrast);
+  auto compute = [&] {
+    return toneGuide(f, matrix, controls[0], controls[1], controls[2],
+                     compression, contrast);
+  };
+  Mat guide;
+  if (auto cache = f.tone) {
+    lock_guard<mutex> guard(cache->lock);
+    if (cache->guide.empty() || cache->matrix != matrix.linear ||
+        cache->controls != controls) {
+      cache->guide = compute();
+      cache->matrix = matrix.linear;
+      cache->controls = controls;
+    }
+    guide = cache->guide;
+  } else {
+    guide = compute();
+  }
   bool profileCurve = (options & dng::Curve) && !f.profile.curve.empty();
   float hdr = a[23] * .01f * std::min(1.f, log2f(compression) * .5f);
   float saturation = a[26] * .01f, vibrance = a[27] * .01f;
@@ -459,6 +496,7 @@ static Vec2f residualWhite(const Mat &pixels, const Vec3f &neutral) {
 static string autoAdjust(const Frame &f, const float *input, int options,
                          float compression, float contrast) {
   Frame proxy = f;
+  proxy.tone.reset(); // The analysis proxy has different pixels.
   double scale = min(1., 192. / max(f.pixels.cols, f.pixels.rows));
   Size size(max(1, cvRound(f.pixels.cols * scale)),
             max(1, cvRound(f.pixels.rows * scale)));
@@ -588,15 +626,15 @@ extern "C" int studio(int op, const char *path, const float *a, size_t n,
       return 0;
     }
     Mat image;
-    if (op == 1) {
+    if (op == 1 || op == 9) {
       auto bytes = embeddedThumbnail(path);
+      if (op == 9 && bytes.empty()) return 0;
       if (!bytes.empty()) {
         send(ctx, bytes.data(), bytes.size());
         return 0;
       }
     }
     if (image.empty()) {
-      shared_ptr<const Frame> small;
       int options = 0;
       float compression = 4, contrast = 50;
       if (n == color::args + 3) {
@@ -614,12 +652,8 @@ extern "C" int studio(int op, const char *path, const float *a, size_t n,
         options = int(mask);
         --n;
       }
-      Frame full;
-      if (op == 3 || op == 7)
-        full = decode(path, false, options);
-      else
-        small = cachedFrame(path, options);
-      const Frame &f = small ? *small : full;
+      auto frame = cachedFrame(path, options, op);
+      const Frame &f = *frame;
       if (op == 4) {
         text(detect(f));
         return 0;

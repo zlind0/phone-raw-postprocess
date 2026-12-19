@@ -76,6 +76,9 @@ fn main() {
     println!("cargo:rustc-link-search=native={}/lib", dst.display());
     println!("cargo:rustc-link-search=native={}/lib", cv.display());
     if windows {
+        for name in ["raw.lib", "turbojpeg.lib"] {
+            println!("cargo:rerun-if-changed={}", cv.join("lib").join(name).display());
+        }
         for lib in [
             "studio",
             "opencv_imgproc",

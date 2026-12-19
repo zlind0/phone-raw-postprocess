@@ -222,7 +222,7 @@ function Editor({
     cancel.current = stop;
     return stop;
   }, [analyzing, reference, p.path, analysisId]);
-  const { url, pending } = useImage(
+  const { url, pending, delta, gpuReady } = useImage(
     p,
     zoom !== 1 ? 7 : 2,
     compare
@@ -232,6 +232,7 @@ function Editor({
         : args,
     msg,
     analyzing,
+    true,
   );
   function update(i: number, ...n: number[]) {
     const values = v.slice();
@@ -304,6 +305,8 @@ function Editor({
         <section className="canvas">
           <Surface
             url={url}
+            gpuReady={gpuReady}
+            delta={compare || cropping || analyzing ? undefined : delta}
             zoom={zoom} onZoom={cropping ? undefined : enlarge}
             crop={cropping ? v.slice(10, 14) : undefined}
             change={(rect) => update(10, ...rect)}

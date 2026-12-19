@@ -1,5 +1,6 @@
 import { useLayoutEffect, useState, useRef, useEffect } from "react";
-import type { PointerEvent } from "react";
+import { LiveColor } from "./LiveColor";
+import type { PointerEvent, RefObject } from "react";
 
 // Unit square to quadrilateral homography. Matches the native sampler.
 function project(q: number[], u: number, v: number) {
@@ -23,13 +24,16 @@ function project(q: number[], u: number, v: number) {
 const clamp = (v: number, min = 0, max = 1) => Math.min(max, Math.max(min, v));
 type Props = {
   url: string;
+  delta?: number[];
+  gpuReady?: RefObject<boolean>;
   zoom?: number | "native";
   onZoom?: (value: number) => void;
   quad?: number[];
   crop?: number[];
   change?: (v: number[]) => void;
 };
-export function Surface({ url, zoom = 1, onZoom, quad, crop, change }: Props) {
+export function Surface({ url, delta, gpuReady, zoom = 1, onZoom, quad, crop, change }: Props) {
+  const source = useRef<HTMLImageElement>(null);
   const box = useRef<HTMLDivElement>(null),
     stage = useRef<HTMLDivElement>(null);
   const [space, resize] = useState([1, 1]),
@@ -151,6 +155,7 @@ export function Surface({ url, zoom = 1, onZoom, quad, crop, change }: Props) {
       >
         {url && (
           <img
+            ref={source}
             src={url}
             draggable={false}
             onLoad={(e) =>
@@ -161,6 +166,7 @@ export function Surface({ url, zoom = 1, onZoom, quad, crop, change }: Props) {
             }
           />
         )}
+        {url && onZoom && gpuReady && <LiveColor ready={gpuReady} source={source} url={url} delta={delta} />}
         {url && quad && (
           <svg viewBox="0 0 1 1" preserveAspectRatio="none">
             <polygon points={quad.join(" ")} fill="none" />

@@ -116,7 +116,7 @@ if (-not ((Test-Path (Join-Path $lib 'z.lib')) -and (Test-Path (Join-Path $inclu
     Copy-Item (Join-Path $lib 'zlibstatic.lib') (Join-Path $lib 'z.lib') -Force
 }
 
-if (-not ((Test-Path (Join-Path $lib 'raw.lib')) -and (Test-Path (Join-Path $include 'libraw\libraw.h')))) {
+if (-not ((Test-Path (Join-Path $lib 'raw-openmp.stamp')) -and (Test-Path (Join-Path $lib 'raw.lib')) -and (Test-Path (Join-Path $include 'libraw\libraw.h')))) {
     Write-Host '=== LibRaw 0.22.3 ==='
     Get-Archive $rawArchive @(
         'https://www.libraw.org/data/LibRaw-0.22.3.tar.gz'
@@ -130,27 +130,34 @@ if (-not ((Test-Path (Join-Path $lib 'raw.lib')) -and (Test-Path (Join-Path $inc
 @echo off
 call "$vsDev" -arch=amd64 -host_arch=amd64 >nul
 cd /d "$rawDir"
-nmake /nologo /f Makefile.msvc COPT_OPT="/DUSE_ZLIB /I..\win\include" lib\libraw_static.lib
+nmake /A /nologo /f Makefile.msvc COPT_OPT="/openmp /DUSE_ZLIB /I..\win\include" lib\libraw_static.lib
 "@ | Set-Content -LiteralPath $bat -Encoding ASCII
     & cmd.exe /c $bat
     if ($LASTEXITCODE -ne 0) { throw 'LibRaw build failed' }
     New-Item -ItemType Directory -Force (Join-Path $include 'libraw') | Out-Null
     Copy-Item (Join-Path $rawDir 'libraw\*.h') (Join-Path $include 'libraw') -Force
     Copy-Item (Join-Path $rawDir 'lib\libraw_static.lib') (Join-Path $lib 'raw.lib') -Force
+    Set-Content (Join-Path $lib 'raw-openmp.stamp') '0.22.3'
 }
 
-if (-not ((Test-Path (Join-Path $lib 'turbojpeg.lib')) -and (Test-Path (Join-Path $include 'turbojpeg.h')))) {
+if (-not ((Test-Path (Join-Path $lib 'jpeg-simd.stamp')) -and (Test-Path (Join-Path $lib 'turbojpeg.lib')) -and (Test-Path (Join-Path $include 'turbojpeg.h')))) {
     Write-Host '=== libjpeg-turbo 3.1.2 ==='
     Get-Archive $jpgArchive @(
         'https://codeload.github.com/libjpeg-turbo/libjpeg-turbo/tar.gz/refs/tags/3.1.2'
     ) $jpgSha
     Expand-Tar (Join-Path $deps $jpgArchive) 'libjpeg-turbo-3.1.2'
-    Invoke-CMakeBuild (Join-Path $deps 'libjpeg-turbo-3.1.2') (Join-Path $deps 'build-jpg') @(
+    if (-not (Get-Command nasm.exe -ErrorAction SilentlyContinue)) {
+        Get-Archive 'nasm.zip' @('https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/win64/nasm-2.16.03-win64.zip') '3ee4782247bcb874378d02f7eab4e294a84d3d15f3f6ee2de2f47a46aa7226e6'
+        Expand-Archive (Join-Path $deps 'nasm.zip') -DestinationPath $deps -Force
+        $env:Path = "$deps\nasm-2.16.03;$env:Path"
+    }
+    Invoke-CMakeBuild (Join-Path $deps 'libjpeg-turbo-3.1.2') (Join-Path $deps 'build-jpg-simd') @(
         "-DCMAKE_INSTALL_PREFIX=$prefix",
         '-DCMAKE_POLICY_VERSION_MINIMUM=3.5',
         '-DENABLE_SHARED=OFF',
         '-DENABLE_STATIC=ON',
-        '-DWITH_SIMD=OFF',
+        '-DWITH_SIMD=ON',
+        '-DREQUIRE_SIMD=ON',
         '-DWITH_TURBOJPEG=ON',
         '-DWITH_TESTS=OFF',
         '-DWITH_TOOLS=OFF',
@@ -158,6 +165,7 @@ if (-not ((Test-Path (Join-Path $lib 'turbojpeg.lib')) -and (Test-Path (Join-Pat
         '-DWITH_CRT_DLL=ON'
     )
     Copy-Item (Join-Path $lib 'turbojpeg-static.lib') (Join-Path $lib 'turbojpeg.lib') -Force
+    Set-Content (Join-Path $lib 'jpeg-simd.stamp') '3.1.2'
 }
 
 if (-not ((Test-Path (Join-Path $lib 'opencv_core.lib')) -and (Test-Path (Join-Path $lib 'opencv_imgproc.lib')) -and (Test-Path (Join-Path $include 'opencv2\core.hpp')))) {

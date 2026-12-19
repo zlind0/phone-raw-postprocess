@@ -18,6 +18,7 @@ extern "C" {
 // gains after the 28 base values (31 floats total); the 3x3 slot carries the
 // fitted correction matrix. Legacy 29-float V5 inputs with 26 base values are
 // accepted with zero saturation and vibrance.
+// Op 9 returns only the embedded preview (empty if unavailable).
 // Desktop adds a 32nd float to the 31-value layout for ops 2/3/6/7/8.
 // Optional floats 33/34 specify HDR+ compression [1,16] and local contrast
 // [0,100], defaulting to 4 and 50.
