@@ -1,0 +1,767 @@
+import React, { useState, useEffect } from "react";
+import { createRoot } from "react-dom/client";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  FolderOpen,
+  Plus,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  ScanLine,
+  RotateCcw,
+  RotateCw,
+  Crop,
+  SlidersHorizontal,
+  Check,
+  Columns2,
+  Grid2X2,
+  SwatchBook,
+  ImagePlus,
+  LoaderCircle,
+  Sun,
+  Palette,
+  Focus,
+  Maximize2,
+  X,
+  ArrowUpRight,
+  Scan,
+} from "lucide-react";
+import {
+  Photo,
+  Edit,
+  Profile,
+  defaults,
+  chartDefaults,
+  renderArgs,
+  bounds,
+  initialQuad,
+  identity,
+  useSaved,
+  useImage,
+  describe,
+  info,
+} from "./engine";
+import { Surface } from "./Surface";
+import "./style.css";
+import { ProfileManager } from "./ProfileManager";
+import { Profiles, matchKey, dimensions } from "./profiles";
+
+const labels = [
+  "曝光",
+  "色温 · 蓝 / 黄",
+  "色调 · 红 / 绿",
+  "高光",
+  "阴影",
+  "白点",
+  "黑点",
+  "降噪",
+  "",
+  "旋转微调",
+  ...Array(4).fill(""),
+  "HDR → SDR",
+  "清晰度",
+  "去朦胧",
+];
+const clean = [...defaults.slice(0, 14), ...identity];
+type Message = (s: string) => void;
+function Thumb({
+  p,
+  onError,
+  profile,
+}: {
+  p: Photo;
+  onError: Message;
+  profile?: Profile;
+}) {
+  const reference = profile?.version === 5 && profile.path === p.path;
+  const { url } = useImage(
+    p,
+    reference ? 2 : 1,
+    reference ? renderArgs(chartDefaults, profile, true) : [],
+    onError,
+  );
+  return url ? (
+    <img src={url} alt={p.name} />
+  ) : (
+    <LoaderCircle className="spin" />
+  );
+}
+function Slider({
+  i,
+  v,
+  set,
+}: {
+  i: number;
+  v: number;
+  set: (n: number) => void;
+}) {
+  const max = i === 0 ? 4 : i === 9 ? 15 : 100,
+    min = i === 7 || i === 14 ? 0 : -max;
+  return (
+    <label className={"slider s" + i} onDoubleClick={() => set(0)}>
+      <span>
+        {labels[i]}
+        <b>
+          {v > 0 ? "+" : ""}
+          {v.toFixed(i === 0 ? 2 : i === 9 ? 1 : 0)}
+          {i === 0 ? " EV" : i === 9 ? "°" : ""}
+        </b>
+      </span>
+      <input
+        type="range"
+        min={min}
+        max={max}
+        step={i === 0 ? 0.05 : i === 9 ? 0.1 : 1}
+        value={v}
+        onChange={(e) => set(+e.target.value)}
+      />
+    </label>
+  );
+}
+type Props = { profileKey?: string; p: Photo; profile?: Profile; msg: Message };
+function Editor({
+  previous,
+  profileKey,
+  p,
+  profile,
+  msg,
+  edit,
+  save,
+  back,
+}: {
+  previous?: Edit;
+  edit: Edit;
+  save: (v: Edit) => void;
+  back: () => void;
+} & Props) {
+  const [compare, show] = useState(false),
+    [zoom, enlarge] = useState(false),
+    [cropping, crop] = useState(false),
+    [busy, wait] = useState(false);
+  const v = edit.values.length === 14 ? [...edit.values, 0, 0, 0] : edit.values,
+    enabled =
+      profile?.version === 5 &&
+      (edit.enabled ?? profile.after < profile.before);
+  const reference = profile?.version === 5 && profile.path === p.path;
+  const useNeutral = edit.useNeutral ?? reference;
+  const args = renderArgs(v, profile, useNeutral, enabled);
+  const { url, pending } = useImage(
+    p,
+    zoom ? 7 : 2,
+    compare
+      ? [...defaults.slice(0, 8), ...v.slice(8, 14), ...identity]
+      : cropping
+        ? [...args.slice(0, 10), ...bounds, ...args.slice(14)]
+        : args,
+    msg,
+  );
+  function update(i: number, ...n: number[]) {
+    const values = v.slice();
+    values.splice(i, n.length, ...n);
+    save({ ...edit, values });
+  }
+  async function output() {
+    wait(true);
+    try {
+      const path = await invoke<string | null>("export", {
+        path: p.path,
+        args,
+        recipe: {
+          version: 5,
+          source: p.path,
+          edit: { ...edit, values: v },
+          enabled,
+          profileKey,
+          profile,
+          args,
+        },
+      });
+      if (path) msg("已导出至 " + path);
+    } catch (e) {
+      msg(String(e));
+    } finally {
+      wait(false);
+    }
+  }
+  const sliders = (...ids: number[]) =>
+    ids.map((i) => <Slider key={i} i={i} v={v[i]} set={(n) => update(i, n)} />);
+  return (
+    <>
+      <header>
+        <button onClick={back}>
+          <ChevronLeft />
+          图库
+        </button>
+        <strong>{p.name}</strong>
+        <span className="dim">
+          {p.mm}　 ƒ/{p.ap}
+        </span>
+        <div className="grow" />
+        <button
+          disabled={cropping}
+          className={compare ? "selected" : ""}
+          onPointerDown={(e) => {
+            e.currentTarget.setPointerCapture(e.pointerId);
+            show(true);
+          }}
+          onLostPointerCapture={() => show(false)}
+          onKeyDown={(e) => {
+            if (e.key === " ") show(true);
+          }}
+          onKeyUp={() => show(false)}
+        >
+          <Columns2 />
+          按住对比
+        </button>
+        <button
+          className="primary"
+          disabled={busy || cropping || pending || !url}
+          onClick={output}
+        >
+          {busy ? <LoaderCircle className="spin" /> : <Download />}
+          {busy ? "导出中" : "导出 JPEG"}
+        </button>
+      </header>
+      <main className="work">
+        <section className="canvas">
+          <Surface
+            url={url}
+            zoom={zoom}
+            crop={cropping ? v.slice(10, 14) : undefined}
+            change={(rect) => update(10, ...rect)}
+          />
+          <footer>
+            <span>
+              {p.w} × {p.h}　DNG
+            </span>
+            {pending ? (
+              <span>
+                <LoaderCircle className="spin" />
+                渲染中
+              </span>
+            ) : compare ? (
+              <span>原始显影</span>
+            ) : null}
+            <button disabled={cropping} onClick={() => enlarge(!zoom)}>
+              <Maximize2 />
+              {zoom ? "适应窗口" : "100%"}
+            </button>
+          </footer>
+        </section>
+        <aside>
+          <div className="row">
+            <h3>
+              <SlidersHorizontal />
+              调整
+            </h3>
+            <button
+              className="text"
+              onClick={() =>
+                save({ values: reference ? chartDefaults : defaults })
+              }
+            >
+              <RotateCcw />
+              重置
+            </button>
+          </div>
+          <div className="profile">
+            <label>
+              <SwatchBook />
+              镜头色彩校准
+              <input
+                type="checkbox"
+                checked={enabled}
+                disabled={profile?.version !== 5}
+                onChange={() => save({ ...edit, enabled: !enabled })}
+              />
+            </label>
+            <small>
+              {profile
+                ? p.mm + "　" + profile.path.split("/").pop()
+                : "未匹配 · 请在图库导入色卡"}
+            </small>
+            {profile && profile.version !== 5 && (
+              <small className="warn">旧版校准已停用，请重新导入原色卡。</small>
+            )}
+            {profile?.version === 5 && (
+              <label style={{ marginTop: 12, fontSize: 13 }}>
+                使用色卡白平衡与曝光
+                <input
+                  type="checkbox"
+                  checked={useNeutral}
+                  onChange={() => save({ ...edit, useNeutral: !useNeutral })}
+                />
+              </label>
+            )}
+            {reference && (
+              <>
+                <small>色卡校验 · 重置后关闭局部调色</small>
+                {previous && (
+                  <button className="text" onClick={() => save(previous)}>
+                    载入旧版微调
+                  </button>
+                )}
+              </>
+            )}
+            {profileKey && profileKey !== p.key && (
+              <small>
+                同镜头匹配 · 色卡 {dimensions(profileKey).join(" × ")}
+              </small>
+            )}
+            {profile?.version === 5 && profile.after >= profile.before && (
+              <small className="warn">留出平均色差增大，建议关闭</small>
+            )}
+          </div>
+          <h4>
+            <Sun />
+            光线
+          </h4>
+          {sliders(0, 14, 3, 4, 5, 6)}
+          <h4>
+            <Palette />
+            白平衡
+          </h4>
+          {sliders(1, 2)}
+          <h4>
+            <Focus />
+            细节
+          </h4>
+          {sliders(15, 16, 7)}
+          <h4>
+            <Crop />
+            构图
+          </h4>
+          <div className="row">
+            <button
+              className={cropping ? "primary" : ""}
+              onClick={() => {
+                enlarge(false);
+                crop(!cropping);
+              }}
+            >
+              {cropping ? <Check /> : <Crop />}
+              {cropping ? "完成" : "裁剪"}
+            </button>
+            <button
+              title="逆时针旋转"
+              onClick={() => update(8, (v[8] + 3) % 4, v[9], ...bounds)}
+            >
+              <RotateCcw />
+            </button>
+            <button
+              title="顺时针旋转"
+              onClick={() => update(8, (v[8] + 1) % 4, v[9], ...bounds)}
+            >
+              <RotateCw />
+            </button>
+            <button
+              onClick={async () => {
+                try {
+                  update(9, await info(6, p.path));
+                } catch (e) {
+                  msg(String(e));
+                }
+              }}
+            >
+              <ScanLine />
+              自动水平
+            </button>
+          </div>
+          {cropping && (
+            <button className="text" onClick={() => update(10, ...bounds)}>
+              清除裁剪
+            </button>
+          )}
+          {sliders(9)}
+        </aside>
+      </main>
+    </>
+  );
+}
+
+function Chart({
+  p,
+  profile,
+  msg,
+  save,
+}: { save: (c: Profile) => Promise<void> } & Props) {
+  const [preview, display] = useState<Profile | undefined>(
+    profile?.version === 5 ? profile : undefined,
+  );
+  const { url, pending } = useImage(
+    p,
+    2,
+    preview ? renderArgs(chartDefaults, preview, true) : clean,
+    msg,
+  );
+  const [quad, set] = useState(profile?.quad ?? initialQuad),
+    [working, wait] = useState(false);
+  const [failure, fail] = useState("");
+  async function locate() {
+    display(undefined);
+    wait(true);
+    fail("");
+    try {
+      set(await info(4, p.path));
+    } catch (e) {
+      fail(String(e));
+    } finally {
+      wait(false);
+    }
+  }
+  useEffect(() => {
+    if (!profile) void locate();
+  }, []);
+  async function calibrate(commit: boolean) {
+    wait(true);
+    fail("");
+    try {
+      const result = preview ?? {
+        ...(await info(5, p.path, quad)),
+        path: p.path,
+        mm: p.mm,
+        quad,
+      };
+      if (commit) await save(result);
+      else display(result);
+    } catch (e) {
+      fail(String(e));
+    } finally {
+      wait(false);
+    }
+  }
+  return (
+    <main className="work">
+      <section className="canvas">
+        <Surface
+          url={url}
+          quad={preview ? undefined : quad}
+          change={(q) => {
+            if (!working) set(q);
+          }}
+        />
+        <footer>
+          <span>{p.name}</span>
+          <span>
+            {working || pending
+              ? "分析中…"
+              : preview
+                ? "已校准 · 灰阶增益 + 3×3 色彩矩阵"
+                : "拖动角点，检查色块取样区"}
+          </span>
+        </footer>
+      </section>
+      <aside>
+        <h2>{p.mm}</h2>
+        <p>{p.lens || p.model}</p>
+        <h4>
+          <Scan />
+          色卡定位
+        </h4>
+        <p>
+          将四个角点对齐色卡外框。1 号角靠近深肤色色块，4 号角靠近白色色块。
+        </p>
+        <div className="row">
+          <button disabled={working} onClick={locate}>
+            <ScanLine />
+            重新识别
+          </button>
+          <button
+            disabled={working}
+            onClick={() => {
+              display(undefined);
+              set([...quad.slice(2), ...quad.slice(0, 2)]);
+            }}
+          >
+            <RotateCw />
+            旋转网格
+          </button>
+        </div>
+        <h4>
+          <Palette />
+          参考色
+        </h4>
+        <p>
+          Classic 24 · 近似 sRGB
+          <br />
+          灰阶估计增益，18 个彩色块留出验证，矩阵保持中性轴。
+        </p>
+        {failure && <p className="warn">{failure}</p>}
+        <button
+          className="wide"
+          disabled={working || pending || !url}
+          onClick={() => (preview ? display(undefined) : calibrate(false))}
+        >
+          {preview ? "返回取样" : "预览校准效果"}
+        </button>
+        {preview && (
+          <div className="profile">
+            留出平均色差 ΔE00
+            <h2>
+              {preview.before.toFixed(2)} → {preview.after.toFixed(2)}
+            </h2>
+            <small>
+              {preview.after < preview.before
+                ? "匹配此镜头时默认应用"
+                : "误差未降低，默认关闭"}
+            </small>
+          </div>
+        )}
+        <button
+          className="primary wide"
+          disabled={pending || working || !url}
+          onClick={() => calibrate(true)}
+        >
+          <Check />
+          保存校准并继续
+        </button>
+      </aside>
+    </main>
+  );
+}
+
+function App() {
+  const [photos, list] = useState<Photo[]>([]),
+    [cards, batch] = useState<Photo[]>([]);
+  const [index, select] = useState(0),
+    [active, open] = useState<Photo>(),
+    [filter, filterBy] = useState("");
+  const [profiles, setProfiles] = useState<Profiles>({});
+  async function syncProfiles(key?: string, profile?: Profile) {
+    const legacy = JSON.parse(localStorage.getItem("studio1.profiles") ?? "{}");
+    const data = await invoke<Profiles>("lens_profiles", {
+      legacy,
+      key: key ?? null,
+      profile: profile ?? null,
+    });
+    setProfiles(data);
+    localStorage.removeItem("studio1.profiles");
+  }
+  useEffect(() => {
+    const reload = () => void syncProfiles().catch((e) => msg(String(e)));
+    reload();
+    window.addEventListener("focus", reload);
+    return () => window.removeEventListener("focus", reload);
+  }, []);
+  const [edits, setEdits] = useSaved<Record<string, Edit>>("edits", {});
+  const [toast, msg] = useState(""),
+    [loading, load] = useState(false);
+  useEffect(() => {
+    if (toast) {
+      const t = setTimeout(() => msg(""), 6000);
+      return () => clearTimeout(t);
+    }
+  }, [toast]);
+  useEffect(() => {
+    void pick("start");
+  }, []);
+  async function pick(mode: string) {
+    load(true);
+    try {
+      const paths = await invoke<string[]>("choose", { mode });
+      if (!paths.length) {
+        if (mode === "folder") msg("未选择目录或目录中没有 DNG");
+        return;
+      }
+      const items: Photo[] = [];
+      for (const path of paths)
+        try {
+          items.push(await describe(path));
+        } catch (e) {
+          msg(path.split("/").pop() + " · " + String(e));
+        }
+      if (!items.length) return;
+      filterBy("");
+      list((prev) =>
+        mode === "folder" || mode === "start"
+          ? items
+          : [...items, ...prev.filter((p) => !paths.includes(p.path))],
+      );
+      if (mode === "cards") {
+        select(0);
+        batch(items);
+      }
+      if (mode === "photo") open(items[0]);
+    } catch (e) {
+      msg(String(e));
+    } finally {
+      load(false);
+    }
+  }
+  const selected = active && matchKey(profiles, active.key);
+  const isReference =
+    active &&
+    selected &&
+    profiles[selected].version === 5 &&
+    profiles[selected].path === active.path;
+  const editKey = (active?.path ?? "") + (isReference ? "#reference-v5" : "");
+  const card = cards[index],
+    filtered = photos.filter((p) => !filter || p.mm === filter);
+  const close = () => batch([]);
+  return (
+    <>
+      {card ? (
+        <>
+          <header>
+            <button onClick={close}>
+              <ChevronLeft />
+              图库
+            </button>
+            <strong>镜头校准</strong>
+            <div className="grow" />
+            <button disabled={!index} onClick={() => select(index - 1)}>
+              <ChevronLeft />
+            </button>
+            {index + 1} / {cards.length}
+            <button
+              disabled={index === cards.length - 1}
+              onClick={() => select(index + 1)}
+            >
+              <ChevronRight />
+            </button>
+          </header>
+          <Chart
+            key={card.path}
+            p={card}
+            msg={msg}
+            profile={
+              profiles[card.key]?.path === card.path
+                ? profiles[card.key]
+                : undefined
+            }
+            save={async (pr) => {
+              await syncProfiles(card.key, pr);
+              if (index + 1 < cards.length) select(index + 1);
+              else close();
+              msg(
+                card.mm +
+                  " 已保存 · 留出平均色差 ΔE00 " +
+                  pr.before.toFixed(2) +
+                  " → " +
+                  pr.after.toFixed(2) +
+                  (pr.after >= pr.before ? "，默认关闭" : ""),
+              );
+            }}
+          />
+        </>
+      ) : active ? (
+        <Editor
+          key={active.path}
+          p={active}
+          msg={msg}
+          profileKey={selected}
+          profile={selected ? profiles[selected] : undefined}
+          previous={isReference ? edits[active.path] : undefined}
+          edit={
+            edits[editKey] ?? { values: isReference ? chartDefaults : defaults }
+          }
+          save={(v) => setEdits({ ...edits, [editKey]: v })}
+          back={() => open(undefined)}
+        />
+      ) : (
+        <>
+          <header>
+            <div className="logo">
+              <i />
+              <i />
+              <i />
+            </div>
+            <strong className="brand">光谱</strong>
+            <span className="wordmark">RAW STUDIO</span>
+            <div className="grow" />
+            <button disabled={loading} onClick={() => pick("cards")}>
+              <SwatchBook />
+              导入色卡
+            </button>
+            <button disabled={loading} onClick={() => pick("folder")}>
+              <FolderOpen />
+              打开文件夹
+            </button>
+            <button
+              disabled={loading}
+              className="primary"
+              onClick={() => pick("photo")}
+            >
+              <Plus />
+              打开 RAW
+            </button>
+          </header>
+          <main className="library">
+            <div className="row">
+              <h1>
+                照片图库 <small>{photos.length}</small>
+              </h1>
+              <ProfileManager
+                profiles={profiles}
+                remove={(key) => syncProfiles(key)}
+              />
+            </div>
+            <div className="filters">
+              {[
+                "",
+                ...Array.from(new Set(photos.map((p) => p.mm))).sort(
+                  (a, b) => parseFloat(a) - parseFloat(b),
+                ),
+              ].map((mm) => (
+                <button
+                  key={mm}
+                  onClick={() => filterBy(mm)}
+                  className={filter === mm ? "selected" : ""}
+                >
+                  {mm || "全部"}
+                </button>
+              ))}
+              <div className="grow" />
+              <span className="dim">
+                {loading ? <LoaderCircle className="spin" /> : <Grid2X2 />}
+                {filtered.length} 张 DNG
+              </span>
+            </div>
+            <div className="gallery">
+              {filtered.map((p) => (
+                <button className="tile" key={p.path} onClick={() => open(p)}>
+                  <div className="photo">
+                    <Thumb p={p} onError={msg} profile={profiles[p.key]} />
+                    <em>DNG</em>
+                    {matchKey(profiles, p.key) && (
+                      <span title="已匹配校准档">
+                        <SwatchBook />
+                      </span>
+                    )}
+                  </div>
+                  <div className="row">
+                    <strong>{p.name}</strong>
+                    <ArrowUpRight />
+                  </div>
+                  <div className="dim">
+                    {p.mm}　·　ƒ/{p.ap}　·　{p.w} × {p.h}
+                  </div>
+                </button>
+              ))}
+            </div>
+            {!photos.length && !loading && (
+              <div className="empty">
+                <ImagePlus size={42} />
+                <h2>打开你的 DNG 照片</h2>
+                <p>选择一个文件夹，或导入不同镜头拍摄的色卡。</p>
+                <button onClick={() => pick("folder")}>
+                  <FolderOpen />
+                  选择文件夹
+                </button>
+              </div>
+            )}
+          </main>
+        </>
+      )}
+      {toast && (
+        <div className="toast" role="status">
+          {toast}
+          <button onClick={() => msg("")}>
+            <X />
+          </button>
+        </div>
+      )}
+    </>
+  );
+}
+createRoot(document.getElementById("root")!).render(<App />);

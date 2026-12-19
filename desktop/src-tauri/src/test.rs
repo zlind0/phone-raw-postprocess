@@ -1,0 +1,154 @@
+use super::*;
+use serde_json::Value;
+
+const CARDS: [(&str, &str); 4] = [
+    ("色卡/IMG20261219172309.dng", "23 mm"),
+    ("色卡/IMG20261219172319.dng", "14 mm"),
+    ("色卡/IMG20261219172328.dng", "65 mm"),
+    ("色卡/IMG20261219172338.dng", "135 mm"),
+];
+
+fn source(name: &str) -> String {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(name)
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn profile(card: &str) -> Vec<f32> {
+    let path = source(card);
+    let points: Vec<f32> = serde_json::from_slice(&process(4, &path, &[]).unwrap()).unwrap();
+    let fit: Value = serde_json::from_slice(&process(5, &path, &points).unwrap()).unwrap();
+    assert_eq!(fit["version"], 5);
+    assert!(fit["after"].as_f64().unwrap() < fit["before"].as_f64().unwrap());
+    let matrix: Vec<f32> = serde_json::from_value(fit["matrix"].clone()).unwrap();
+    assert_eq!(matrix.len(), 9);
+    assert!(matrix.iter().all(|x| x.is_finite() && x.abs() <= 8.));
+    for row in matrix.chunks_exact(3) {
+        assert!((row.iter().sum::<f32>() - 1.).abs() < 0.01)
+    }
+    let neutral: Vec<f32> = serde_json::from_value(fit["neutral"].clone()).unwrap();
+    assert_eq!(neutral.len(), 3);
+    assert!(neutral.iter().all(|x| *x > 0. && *x <= 20.));
+    let mut args = vec![0.; 12];
+    args.extend([1., 1.]);
+    args.extend(matrix);
+    args.extend([0., 0., 0.]);
+    args.extend(neutral);
+    assert_eq!(args.len(), 29);
+    args
+}
+
+#[test]
+#[ignore = "requires all four ColorChecker DNGs under 色卡/"]
+fn charts() {
+    fs::create_dir_all(source(".deps/test")).unwrap();
+    for (i, (card, _)) in CARDS.iter().enumerate() {
+        let path = source(card);
+        let args = profile(card);
+        let stem = source(&format!(".deps/test/chart{}", i + 1));
+        fs::write(format!("{stem}.json"), process(4, &path, &[]).unwrap()).unwrap();
+        for op in [2, 3] {
+            fs::write(
+                format!("{stem}-{op}.jpg"),
+                process(op, &path, &args).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the four new chart DNGs and the local OPPO fixture DNGs"]
+fn fixtures() {
+    fs::create_dir_all(source(".deps/test")).unwrap();
+    let base = [
+        0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 1., 1., 1., 0., 0., 0., 1., 0., 0., 0., 1.,
+    ];
+    let _ = profile(CARDS[1].0);
+    let _ = profile(CARDS[2].0);
+    for (card, name, w, h) in [
+        (CARDS[0].0, "IMG20261216102417.dng", 8192, 6144),
+        (CARDS[3].0, "IMG20261216163513.dng", 4096, 3072),
+    ] {
+        let path = source(name);
+        let mut adjusted = profile(card);
+        adjusted[26..29].fill(1.);
+        let preview = process(2, &path, &base).unwrap();
+        assert!(preview != process(2, &path, &adjusted).unwrap());
+        for i in 0..8 {
+            let mut a = adjusted.clone();
+            a[i] = if i == 0 { 0.3 } else { 35. };
+            assert!(
+                preview != process(2, &path, &a).unwrap(),
+                "slider {i} had no effect"
+            );
+        }
+        adjusted[..14].copy_from_slice(&[
+            0.2, 5., -5., -20., 10., 8., -5., 15., 1., 1.5, 0.25, 0.25, 0.5, 0.5,
+        ]);
+        let jpeg = process(3, &path, &adjusted).unwrap();
+        let pos = jpeg.windows(2).position(|x| x == [0xff, 0xc0]).unwrap();
+        let size = |offset: usize| u16::from_be_bytes([jpeg[pos + offset], jpeg[pos + offset + 1]]);
+        assert_eq!((size(7), size(5)), (w / 2, h / 2));
+        fs::write(source(&format!(".deps/test/{name}.jpg")), jpeg).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires both December 3 OPPO landscape files"]
+fn landscape() {
+    fs::create_dir_all(source(".deps/test")).unwrap();
+    for (card, name) in [
+        (CARDS[2].0, "IMG20261203150939.dng"),
+        (CARDS[0].0, "IMG20261203151009.dng"),
+    ] {
+        let path = source(name);
+        let meta = |name: &str| {
+            String::from_utf8(process(0, &source(name), &[]).unwrap())
+                .unwrap()
+                .split('\t')
+                .take(3)
+                .collect::<Vec<_>>()
+                .join("|")
+        };
+        assert_eq!(meta(card), meta(name));
+        let mut args = profile(card);
+        args[26..29].fill(1.);
+        let original = process(2, &path, &args).unwrap();
+        let mut off = args.clone();
+        off[14..23].copy_from_slice(&[1., 0., 0., 0., 1., 0., 0., 0., 1.]);
+        assert!(process(2, &path, &off).unwrap() == process(2, &path, &args[..26]).unwrap());
+        assert_eq!(
+            process(2, &path, &args[..23]).unwrap() == process(2, &path, &args[..26]).unwrap(),
+            true
+        );
+        for i in 23..26 {
+            args[i] = 65.;
+            assert!(process(2, &path, &args).unwrap() != original);
+            args[i] = 0.;
+        }
+        for (label, controls) in [
+            ("old", [0., 0., 0.]),
+            ("mapped", [75., 0., 0.]),
+            ("effects", [75., 30., 40.]),
+        ] {
+            args[23..26].copy_from_slice(&controls);
+            fs::write(
+                source(&format!(".deps/test/{name}-{label}.jpg")),
+                process(2, &path, &args).unwrap(),
+            )
+            .unwrap();
+        }
+        let mut off = args.clone();
+        off[14..23].copy_from_slice(&[1., 0., 0., 0., 1., 0., 0., 0., 1.]);
+        fs::write(
+            source(&format!(".deps/test/{name}-off.jpg")),
+            process(3, &path, &off).unwrap(),
+        )
+        .unwrap();
+        let jpeg = process(3, &path, &args).unwrap();
+        fs::write(source(&format!(".deps/test/{name}-export.jpg")), jpeg).unwrap();
+    }
+}

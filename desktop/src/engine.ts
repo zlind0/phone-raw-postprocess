@@ -1,0 +1,139 @@
+import { invoke } from "@tauri-apps/api/core";
+import { useState, useEffect } from "react";
+
+export const identity = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+export const bounds = [0, 0, 1, 1];
+export const defaults = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ...bounds, 75, 0, 0];
+export const initialQuad = [0.1, 0.1, 0.9, 0.1, 0.9, 0.9, 0.1, 0.9];
+export type Photo = {
+  path: string;
+  name: string;
+  model: string;
+  lens: string;
+  key: string;
+  mm: string;
+  w: number;
+  h: number;
+  ap: string;
+};
+export type Profile = {
+  version?: number;
+  neutral?: number[];
+  matrix?: number[];
+  path: string;
+  quad: number[];
+  before: number;
+  after: number;
+  mm: string;
+};
+export type Edit = {
+  values: number[];
+  enabled?: boolean;
+  useNeutral?: boolean;
+};
+export function useSaved<T>(name: string, initial: T) {
+  const [value, set] = useState<T>(
+    () =>
+      JSON.parse(localStorage.getItem("studio1." + name) ?? "null") ?? initial,
+  );
+  useEffect(
+    () => localStorage.setItem("studio1." + name, JSON.stringify(value)),
+    [value, name],
+  );
+  return [value, set] as const;
+}
+export const call = (op: number, path: string, args: number[] = []) =>
+  invoke<ArrayBuffer>("engine", { op, path, args });
+export async function info(op: number, path: string, args?: number[]) {
+  const text = new TextDecoder().decode(await call(op, path, args));
+  return JSON.parse(text);
+}
+export async function describe(path: string): Promise<Photo> {
+  const [model, lens, focal, eq, w, h, ap] = new TextDecoder()
+    .decode(await call(0, path))
+    .split("\t");
+  return {
+    path,
+    name: path.split(/[\\/]/).pop()!,
+    model,
+    lens,
+    mm: (+eq ? eq : focal) + " mm",
+    key: [model, lens, focal, ...[w, h].sort()].join("|"),
+    w: +w,
+    h: +h,
+    ap,
+  };
+}
+// Keep at most one pending slider request. Superseded results never replace a newer frame.
+let queue = Promise.resolve();
+export function useImage(
+  photo: Photo,
+  op: number,
+  args: number[],
+  error: (s: string) => void,
+) {
+  const [frame, set] = useState({ url: "", path: "" });
+  const [pending, wait] = useState(true);
+  const id = JSON.stringify(args);
+  useEffect(() => {
+    let active = true;
+    wait(true);
+    const timer = setTimeout(
+      () => {
+        const task = async () => {
+          if (!active) return;
+          try {
+            const bytes = await call(op, photo.path, JSON.parse(id));
+            if (active)
+              set({
+                url: URL.createObjectURL(
+                  new Blob([bytes], { type: "image/jpeg" }),
+                ),
+                path: photo.path,
+              });
+          } catch (e) {
+            if (active) error(String(e));
+          } finally {
+            if (active) wait(false);
+          }
+        };
+        if (op === 1) void task();
+        else queue = queue.then(task);
+      },
+      op === 7 ? 350 : op === 2 ? 45 : 0,
+    );
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [op, id, photo.path]);
+  useEffect(
+    () => () => {
+      if (frame.url) URL.revokeObjectURL(frame.url);
+    },
+    [frame],
+  );
+  return { url: frame.path === photo.path ? frame.url : "", pending };
+}
+
+export const chartDefaults = [...defaults.slice(0, 14), 0, 0, 0];
+export function renderArgs(
+  values: number[],
+  profile?: Profile,
+  useNeutral = false,
+  apply = true,
+) {
+  const v5 =
+    profile?.version === 5 &&
+    profile.matrix?.length === 9 &&
+    profile.neutral?.length === 3;
+  const args = [
+    ...values.slice(0, 14),
+    ...(v5 && apply ? profile.matrix! : identity),
+    ...values.slice(14),
+  ];
+  // Legacy profiles are ignored instead of silently falling back to V3/V4.
+  if (v5)
+    args.push(...(useNeutral ? profile.neutral! : [1, 1, 1]));
+  return args;
+}

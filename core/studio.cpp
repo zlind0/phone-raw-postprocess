@@ -1,0 +1,277 @@
+#include "studio.h"
+#include "internal.h"
+#include <algorithm>
+#include <cmath>
+#include <libraw/libraw.h>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <turbojpeg.h>
+using namespace cv;
+using namespace std;
+
+static void check(int code) {
+  if (code)
+    throw runtime_error(libraw_strerror(code));
+}
+static string metadata(const char *path) {
+  LibRaw raw;
+  check(raw.open_file(path));
+  auto &d = raw.imgdata;
+  auto &s = d.sizes;
+  ostringstream out;
+  out << d.idata.model << '\t' << d.lens.Lens << '\t' << d.other.focal_len
+      << '\t' << d.lens.FocalLengthIn35mmFormat << '\t'
+      << (s.flip & 4 ? s.height : s.width) << '\t'
+      << (s.flip & 4 ? s.width : s.height) << '\t' << d.other.aperture;
+  return out.str();
+}
+static Frame decode(const char *path, bool small) {
+  LibRaw raw;
+  check(raw.open_file(path));
+  auto &d = raw.imgdata;
+  auto &p = d.params;
+  p.use_camera_wb = 1;
+  p.no_auto_bright = 1;
+  p.output_bps = 16;
+  p.gamm[0] = p.gamm[1] = 1;
+  p.output_color = 0;
+  p.half_size = small;
+  p.user_qual = 0;
+  p.highlight = 1;
+  check(raw.unpack());
+  check(raw.dcraw_process());
+  Frame f;
+  const float ev = d.color.dng_levels.baseline_exposure;
+  if (std::isfinite(ev) && std::abs(ev) < 10)
+    f.baseline = ev;
+  for (int i = 0; i < 3; i++)
+    for (int j = 0; j < 3; j++)
+      f.rgb(i, j) = d.color.rgb_cam[i][j];
+  int w, h, c, b;
+  raw.get_mem_image_format(&w, &h, &c, &b);
+  if (c != 3 || b != 16 || w < 2 || h < 2)
+    throw runtime_error("不支持的 RAW 通道或尺寸");
+  Mat linear(h, w, CV_16UC3);
+  check(raw.copy_mem_image(linear.data, linear.step, 0));
+  raw.recycle();
+  if (small && max(w, h) > 1600) {
+    double scale = 1600. / max(w, h);
+    resize(linear, linear, {}, scale, scale, INTER_AREA);
+  }
+  linear.convertTo(f.pixels, CV_32F, 1. / 65535);
+  return f;
+}
+static Mat thumbnail(const char *path) {
+  LibRaw raw;
+  check(raw.open_file(path));
+  auto &t = raw.imgdata.thumbnail;
+  int flip = raw.imgdata.sizes.flip;
+  if (!raw.unpack_thumb() && t.tformat == LIBRAW_THUMBNAIL_JPEG) {
+    unique_ptr<void, decltype(&tjDestroy)> h(tjInitDecompress(), tjDestroy);
+    auto data = reinterpret_cast<unsigned char *>(t.thumb);
+    int w, height, sub, cs;
+    if (h && !tjDecompressHeader3(h.get(), data, t.tlength, &w, &height, &sub,
+                                  &cs)) {
+      w = (w + 7) / 8;
+      height = (height + 7) / 8;
+      Mat image(height, w, CV_8UC3);
+      if (!tjDecompress2(h.get(), data, t.tlength, image.data, w, 0, height,
+                         TJPF_RGB, 0)) {
+        if (flip & 4)
+          transpose(image, image);
+        if (flip & 2)
+          cv::flip(image, image, (flip & 4) ? 1 : 0);
+        if (flip & 1)
+          cv::flip(image, image, (flip & 4) ? 0 : 1);
+        return image;
+      }
+    }
+  }
+  return {};
+}
+static vector<uchar> jpeg(const Mat &m, int quality) {
+  unique_ptr<void, decltype(&tjDestroy)> h(tjInitCompress(), tjDestroy);
+  unsigned char *data = nullptr;
+  unsigned long len = 0;
+  if (!h)
+    throw runtime_error("JPEG 初始化失败");
+  int err = tjCompress2(h.get(), m.data, m.cols, m.step, m.rows, TJPF_RGB,
+                        &data, &len, TJSAMP_444, quality, 0);
+  unique_ptr<uchar, decltype(&tjFree)> bytes(data, tjFree);
+  if (err)
+    throw runtime_error(tjGetErrorStr2(h.get()));
+  return {data, data + len};
+}
+static Mat geometry(Mat m, const float *a) {
+  int turns = (int(a[8]) % 4 + 4) % 4;
+  if (turns)
+    rotate(m, m, turns - 1);
+  if (a[9] != 0) {
+    double angle = abs(a[9]) * CV_PI / 180;
+    double zoom =
+        cos(angle) + sin(angle) * max(m.rows, m.cols) / min(m.rows, m.cols);
+    auto x = getRotationMatrix2D(Point2f((m.cols - 1) * .5, (m.rows - 1) * .5),
+                                 -a[9], zoom);
+    warpAffine(m, m, x, m.size(), INTER_LINEAR, BORDER_REPLICATE);
+  }
+  int x = cvRound(m.cols * a[10]), y = cvRound(m.rows * a[11]);
+  int w = min(m.cols - x, cvRound(m.cols * a[12])),
+      h = min(m.rows - y, cvRound(m.rows * a[13]));
+  if (x < 0 || y < 0 || w < 1 || h < 1)
+    throw runtime_error("裁剪区域无效");
+  return m(Rect(x, y, w, h));
+}
+color::Correction::Correction(const Matx33f &rgb, const float *a,
+                              size_t count) {
+  scale =
+      Vec3f(exp2f(a[1] * .008f), exp2f(a[2] * .006f), exp2f(-a[1] * .008f)) *
+      exp2f(a[0] + 1.25f);
+  if (count == color::args) {
+    for (int c = 0; c < 3; c++) {
+      if (!(a[26 + c] > 0) || !isfinite(a[26 + c]))
+        throw runtime_error("无效的灰阶增益");
+      scale[c] *= a[26 + c];
+    }
+  }
+  // Args 14..22 carry the fitted 3x3 correction matrix; neutral gains scale
+  // the white-balanced camera channels before the camera matrix.
+  linear = Matx33f(a + 14) * rgb * Matx33f::diag(scale);
+}
+static Mat render(const Frame &f, const float *a, size_t count) {
+  color::Correction matrix(f.rgb, a, count);
+  Mat guide = toneGuide(f, matrix, a[23] / 100, a[24] / 100, a[25] / 100);
+  Mat out(f.pixels.size(), CV_8UC3);
+  // Sample the same luminance curve for interactive and full-resolution output.
+  vector<float> curve(65537);
+  for (int i = 0; i <= 65536; i++) {
+    float x = i / 8192.f;
+    float s = 1 / (1 + 8 * x), h = x / (x + .35f);
+    float y = x * exp2f(.018f * (a[3] * h * h + a[4] * s) + .012f * a[5] * h);
+    y += a[6] * .00055f * s * s;
+    y = color::shoulder(y);
+    curve[i] = max(0.f, y);
+  }
+  static const auto lut = [] {
+    vector<uchar> t(65536);
+    for (int i = 0; i < 65536; i++)
+      t[i] = saturate_cast<uchar>(255 * color::srgb(i / 65535.f));
+    return t;
+  }();
+  parallel_for_(Range(0, out.rows), [&](const Range &r) {
+    for (int y = r.start; y < r.end; y++) {
+      float gy = std::max(0.f, (y + .5f) * guide.rows / out.rows - .5f);
+      int row = int(gy);
+      const Vec2f *top = guide.empty() ? nullptr : guide.ptr<Vec2f>(row);
+      const Vec2f *bottom =
+          guide.empty() ? nullptr
+                        : guide.ptr<Vec2f>(std::min(row + 1, guide.rows - 1));
+      auto src = f.pixels.ptr<Vec3f>(y);
+      auto dst = out.ptr<Vec3b>(y);
+      for (int x = 0; x < out.cols; x++) {
+        auto v = matrix * src[x];
+        if (top) {
+          auto adjustment = top[x] + (bottom[x] - top[x]) * (gy - row);
+          float veil = adjustment[1];
+          // Limit subtraction at dark edges and protect the black point.
+          if (veil > 0)
+            veil = std::min(veil,
+                            .88f * std::max(0.f, std::min({v[0], v[1], v[2]})));
+          v = (v - Vec3f::all(veil)) * (adjustment[0] / (1 - veil));
+        }
+        float l = max(0.f, v.dot(Vec3f(.2126f, .7152f, .0722f)));
+        float u = min(65535.f, l * 8192);
+        int j = int(u);
+        float t = curve[j] + (u - j) * (curve[j + 1] - curve[j]);
+        float gain = (t - curve[0]) / max(l, 1e-7f);
+        for (int k = 0; k < 3; k++)
+          dst[x][k] =
+              lut[saturate_cast<ushort>((v[k] * gain + curve[0]) * 65535)];
+      }
+    }
+  });
+  if (a[7] > 0) {
+    Mat clean;
+    bilateralFilter(out, clean, 5, 1 + a[7] * .85, 1 + a[7] * .025);
+    out = clean;
+  }
+  out = geometry(out, a);
+  return out;
+}
+static string level(const Mat &image) {
+  Mat gray;
+  cvtColor(image, gray, COLOR_RGB2GRAY);
+  Canny(gray, gray, 60, 145);
+  vector<Vec4i> lines;
+  HoughLinesP(gray, lines, 1, CV_PI / 720, 65, min(gray.cols, gray.rows) * .12,
+              15);
+  vector<double> scores(61);
+  for (auto l : lines) {
+    double x = l[2] - l[0], y = l[3] - l[1];
+    int bin = cvRound(remainder(atan2(y, x) * 180 / CV_PI, 90.) * 2) + 30;
+    if (bin >= 0 && bin <= 60)
+      scores[bin] += hypot(x, y);
+  }
+  int best = max_element(scores.begin(), scores.end()) - scores.begin();
+  if (scores[best] < min(gray.cols, gray.rows) * .45)
+    throw runtime_error("没有可靠的水平或垂直线，请手动微调");
+  return to_string((30 - best) * .5);
+}
+extern "C" int studio(int op, const char *path, const float *a, size_t n,
+                      void (*send)(void *, const void *, size_t), void *ctx) {
+  static mutex lock;
+  lock_guard<mutex> guard(lock);
+  auto text = [&](const string &s) { send(ctx, s.data(), s.size()); };
+  try {
+    if (op == 0) {
+      text(metadata(path));
+      return 0;
+    }
+    Mat image;
+    if (op == 1)
+      image = thumbnail(path);
+    if (image.empty()) {
+      static string key;
+      static Frame cache;
+      Frame full;
+      if (op == 3 || op == 7)
+        full = decode(path, false);
+      else if (key != path) {
+        cache = decode(path, true);
+        key = path;
+      }
+      const auto &f = full.pixels.empty() ? cache : full;
+      if (op == 4) {
+        text(detect(f));
+        return 0;
+      }
+      if (op == 5 && n == 8) {
+        text(fit(f, a));
+        return 0;
+      }
+      float base[26] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                        1, 1, 1, 0, 0, 0, 1, 0, 0, 0, 1};
+      if (op == 1 || op == 6)
+        a = base;
+      else if (n == 23) {
+        std::copy_n(a, 23, base);
+        a = base;
+      } else if (n != 26 && n != color::args)
+        throw runtime_error("参数错误");
+      image = render(f, a, op == 1 || op == 6 ? 26 : n);
+      if (op == 6) {
+        text(level(image));
+        return 0;
+      }
+    }
+    auto bytes = jpeg(image, op == 3 ? 97 : op == 1 ? 82 : 93);
+    send(ctx, bytes.data(), bytes.size());
+    return 0;
+  } catch (const exception &e) {
+    text(e.what());
+    return -1;
+  } catch (...) {
+    text("RAW 处理失败");
+    return -1;
+  }
+}

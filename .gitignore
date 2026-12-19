@@ -1,0 +1,10 @@
+.deps/
+node_modules/
+target/
+dist/
+*.dng
+*.DNG
+.DS_Store
+desktop/src-tauri/gen/
+/Raw Studio.app/
+tmp/
