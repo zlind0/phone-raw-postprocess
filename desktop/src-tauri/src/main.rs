@@ -65,6 +65,10 @@ async fn engine(op: i32, path: String, args: Vec<f32>) -> Result<Response, Strin
 }
 fn list(dir: PathBuf) -> Result<Vec<PathBuf>, String> {
     let dir = dir.canonicalize().map_err(|e| e.to_string())?;
+    let dir = match dir.to_string_lossy().strip_prefix(r"\\?\") {
+        Some(path) => PathBuf::from(path),
+        None => dir,
+    };
     let mut paths: Vec<_> = fs::read_dir(dir)
         .map_err(|e| e.to_string())?
         .flatten()

@@ -8,3 +8,4 @@ dist/
 desktop/src-tauri/gen/
 /Raw Studio.app/
 tmp/
+example_dngs/

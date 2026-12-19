@@ -1,9 +1,37 @@
 #include "../core/studio.h"
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#endif
 #include <fstream>
 #include <iostream>
 #include <sstream>
 #include <vector>
 using namespace std;
+static vector<string> arguments(int argc, char **argv) {
+  vector<string> out;
+#ifdef _WIN32
+  int count = 0;
+  LPWSTR *wide = CommandLineToArgvW(GetCommandLineW(), &count);
+  if (!wide)
+    return out;
+  for (int i = 1; i < count; i++) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, wide[i], -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 0)
+      continue;
+    string s(static_cast<size_t>(n - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide[i], -1, s.data(), n, nullptr, nullptr);
+    out.push_back(s);
+  }
+  LocalFree(wide);
+  (void)argc;
+  (void)argv;
+#else
+  for (int i = 1; i < argc; i++)
+    out.emplace_back(argv[i]);
+#endif
+  return out;
+}
 string run(int op, const char *path, vector<float> p = {}) {
   string s;
   if (studio(
@@ -19,11 +47,12 @@ int main(int argc, char **argv) {
   vector<float> base = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                         1, 1, 1, 0, 0, 0, 1, 0, 0, 0, 1};
   int fail = 0;
-  for (int i = 1; i < argc; i++)
+  auto args = arguments(argc, argv);
+  for (size_t i = 0; i < args.size(); i++)
     try {
-      auto path = argv[i];
+      const char *path = args[i].c_str();
       cout << path << " " << run(0, path) << endl;
-      auto stem = to_string(i);
+      auto stem = to_string(i + 1);
       ofstream(stem + "-thumb.jpg", ios::binary) << run(1, path);
       ofstream(stem + ".jpg", ios::binary) << run(2, path, base);
       if (string(path).find("色卡") != string::npos) {

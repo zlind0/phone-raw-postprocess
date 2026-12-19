@@ -3,7 +3,7 @@ import { useState, useEffect } from "react";
 
 export const identity = [1, 0, 0, 0, 1, 0, 0, 0, 1];
 export const bounds = [0, 0, 1, 1];
-export const defaults = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ...bounds, 75, 0, 0];
+export const defaults = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ...bounds, 75, 0, 0, 0, 0];
 export const initialQuad = [0.1, 0.1, 0.9, 0.1, 0.9, 0.9, 0.1, 0.9];
 export type Photo = {
   path: string;
@@ -189,7 +189,7 @@ export function useThumb(
   return { url: frame.path === photo.path ? frame.url : "", pending };
 }
 
-export const chartDefaults = [...defaults.slice(0, 14), 0, 0, 0];
+export const chartDefaults = [...defaults.slice(0, 14), 0, 0, 0, 0, 0];
 export function renderArgs(
   values: number[],
   profile?: Profile,

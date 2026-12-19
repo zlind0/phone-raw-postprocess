@@ -1,5 +1,15 @@
 #include "studio.h"
 #include "internal.h"
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#undef small
+#endif
 #include <algorithm>
 #include <cmath>
 #include <libraw/libraw.h>
@@ -10,13 +20,26 @@
 using namespace cv;
 using namespace std;
 
+static int openRaw(LibRaw &raw, const char *path) {
+#ifdef _WIN32
+  int count = MultiByteToWideChar(CP_UTF8, 0, path, -1, nullptr, 0);
+  if (count <= 0)
+    return LIBRAW_IO_ERROR;
+  wstring wide(static_cast<size_t>(count), L'\0');
+  if (!MultiByteToWideChar(CP_UTF8, 0, path, -1, wide.data(), count))
+    return LIBRAW_IO_ERROR;
+  return raw.open_file(wide.c_str());
+#else
+  return raw.open_file(path);
+#endif
+}
 static void check(int code) {
   if (code)
     throw runtime_error(libraw_strerror(code));
 }
 static string metadata(const char *path) {
   LibRaw raw;
-  check(raw.open_file(path));
+  check(openRaw(raw, path));
   auto &d = raw.imgdata;
   auto &s = d.sizes;
   ostringstream out;
@@ -28,7 +51,7 @@ static string metadata(const char *path) {
 }
 static Frame decode(const char *path, bool small) {
   LibRaw raw;
-  check(raw.open_file(path));
+  check(openRaw(raw, path));
   auto &d = raw.imgdata;
   auto &p = d.params;
   p.use_camera_wb = 1;
@@ -81,7 +104,7 @@ static vector<uchar> jpeg(const Mat &m, int quality,
 // of rendering RAW, then only encode the small preview for the webview.
 static vector<uchar> embeddedThumbnail(const char *path, int maxSide = 1024) {
   LibRaw raw;
-  if (raw.open_file(path))
+  if (openRaw(raw, path))
     return {};
   auto &t = raw.imgdata.thumbnail;
   int orient = raw.imgdata.sizes.flip;
@@ -163,9 +186,10 @@ color::Correction::Correction(const Matx33f &rgb, const float *a,
       exp2f(a[0] + 1.25f);
   if (count == color::args) {
     for (int c = 0; c < 3; c++) {
-      if (!(a[26 + c] > 0) || !isfinite(a[26 + c]))
+      float gain = a[color::baseArgs + c];
+      if (!(gain > 0) || !isfinite(gain))
         throw runtime_error("无效的灰阶增益");
-      scale[c] *= a[26 + c];
+      scale[c] *= gain;
     }
   }
   // Args 14..22 carry the fitted 3x3 correction matrix; neutral gains scale
@@ -188,9 +212,22 @@ static shared_ptr<const Frame> cachedFrame(const char *path) {
   }
   return cache.frame;
 }
+// 经曝光与曲线映射后的线性 RGB。饱和度均匀缩放色度，自然饱和度主要作用于
+// 低饱和区域，避免已鲜艳的颜色进一步溢出；亮度保持不变。
+static void adjustColor(float *c, float saturation, float vibrance) {
+  if (saturation == 0 && vibrance == 0)
+    return;
+  float luma = c[0] * .2126f + c[1] * .7152f + c[2] * .0722f;
+  float hi = max(c[0], max(c[1], c[2])), lo = min(c[0], min(c[1], c[2]));
+  float s = hi > 1e-6f ? std::clamp((hi - lo) / hi, 0.f, 1.f) : 0.f;
+  float factor = (1 + saturation) * (1 + vibrance * (1 - s));
+  for (int k = 0; k < 3; k++)
+    c[k] = luma + (c[k] - luma) * factor;
+}
 static Mat render(const Frame &f, const float *a, size_t count) {
   color::Correction matrix(f.rgb, a, count);
   Mat guide = toneGuide(f, matrix, a[23] / 100, a[24] / 100, a[25] / 100);
+  float saturation = a[26] * .01f, vibrance = a[27] * .01f;
   Mat out(f.pixels.size(), CV_8UC3);
   // Sample the same luminance curve for interactive and full-resolution output.
   vector<float> curve(65537);
@@ -234,9 +271,12 @@ static Mat render(const Frame &f, const float *a, size_t count) {
         int j = int(u);
         float t = curve[j] + (u - j) * (curve[j + 1] - curve[j]);
         float gain = (t - curve[0]) / max(l, 1e-7f);
+        float c[3];
         for (int k = 0; k < 3; k++)
-          dst[x][k] =
-              lut[saturate_cast<ushort>((v[k] * gain + curve[0]) * 65535)];
+          c[k] = v[k] * gain + curve[0];
+        adjustColor(c, saturation, vibrance);
+        for (int k = 0; k < 3; k++)
+          dst[x][k] = lut[saturate_cast<ushort>(c[k] * 65535)];
       }
     }
   });
@@ -299,16 +339,28 @@ extern "C" int studio(int op, const char *path, const float *a, size_t n,
         text(fit(f, a));
         return 0;
       }
-      float base[26] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        1, 1, 1, 0, 0, 0, 1, 0, 0, 0, 1};
+      float base[color::baseArgs] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                     1, 1, 1, 0, 0, 0, 1, 0, 0, 0, 1,
+                                     0, 0, 0, 0, 0};
+      float normalized[color::args];
+      std::copy_n(base, color::baseArgs, normalized);
+      std::fill_n(normalized + color::baseArgs, 3, 1.f);
       if (op == 1 || op == 6)
-        a = base;
-      else if (n == 23) {
-        std::copy_n(a, 23, base);
-        a = base;
-      } else if (n != 26 && n != color::args)
+        a = normalized;
+      else if (n == 23 || n == 26) {
+        std::copy_n(a, n, normalized);
+        a = normalized;
+      } else if (n == 28) {
+        std::copy_n(a, n, normalized);
+        a = normalized;
+      } else if (n == 29) {
+        // Legacy V5 layout: 26 base controls followed by three neutral gains.
+        std::copy_n(a, 26, normalized);
+        std::copy_n(a + 26, 3, normalized + color::baseArgs);
+        a = normalized;
+      } else if (n != color::args)
         throw runtime_error("参数错误");
-      image = render(f, a, op == 1 || op == 6 ? 26 : n);
+      image = render(f, a, color::args);
       if (op == 6) {
         text(level(image));
         return 0;

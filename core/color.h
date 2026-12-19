@@ -3,7 +3,7 @@
 #include <opencv2/core.hpp>
 
 namespace color {
-constexpr int baseArgs = 26;
+constexpr int baseArgs = 28;
 constexpr int args = baseArgs + 3; // base controls + camera-space neutral gains
 inline float srgb(float x) {
   return x <= .0031308f ? 12.92f * x : 1.055f * powf(x, 1 / 2.4f) - .055f;

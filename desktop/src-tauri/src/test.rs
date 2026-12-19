@@ -9,11 +9,12 @@ const CARDS: [(&str, &str); 4] = [
 ];
 
 fn source(name: &str) -> String {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(name)
-        .to_string_lossy()
-        .into_owned()
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut path = root.join(name);
+    if name.ends_with(".dng") && !path.exists() {
+        path = root.join("example_dngs").join(name);
+    }
+    path.to_string_lossy().into_owned()
 }
 
 fn profile(card: &str) -> Vec<f32> {
@@ -34,9 +35,9 @@ fn profile(card: &str) -> Vec<f32> {
     let mut args = vec![0.; 12];
     args.extend([1., 1.]);
     args.extend(matrix);
-    args.extend([0., 0., 0.]);
+    args.extend([0., 0., 0., 0., 0.]);
     args.extend(neutral);
-    assert_eq!(args.len(), 29);
+    assert_eq!(args.len(), 31);
     args
 }
 
@@ -74,14 +75,23 @@ fn fixtures() {
     ] {
         let path = source(name);
         let mut adjusted = profile(card);
-        adjusted[26..29].fill(1.);
+        adjusted[28..31].fill(1.);
         let preview = process(2, &path, &base).unwrap();
-        assert!(preview != process(2, &path, &adjusted).unwrap());
+        let rendered = process(2, &path, &adjusted).unwrap();
+        assert!(preview != rendered);
         for i in 0..8 {
             let mut a = adjusted.clone();
             a[i] = if i == 0 { 0.3 } else { 35. };
             assert!(
                 preview != process(2, &path, &a).unwrap(),
+                "slider {i} had no effect"
+            );
+        }
+        for i in 26..28 {
+            let mut a = adjusted.clone();
+            a[i] = 35.;
+            assert!(
+                rendered != process(2, &path, &a).unwrap(),
                 "slider {i} had no effect"
             );
         }
@@ -115,7 +125,7 @@ fn landscape() {
         };
         assert_eq!(meta(card), meta(name));
         let mut args = profile(card);
-        args[26..29].fill(1.);
+        args[28..31].fill(1.);
         let original = process(2, &path, &args).unwrap();
         let mut off = args.clone();
         off[14..23].copy_from_slice(&[1., 0., 0., 0., 1., 0., 0., 0., 1.]);
@@ -124,7 +134,11 @@ fn landscape() {
             process(2, &path, &args[..23]).unwrap() == process(2, &path, &args[..26]).unwrap(),
             true
         );
-        for i in 23..26 {
+        let mut legacy = args[..26].to_vec();
+        legacy.extend_from_slice(&args[28..31]);
+        assert_eq!(legacy.len(), 29);
+        assert!(process(2, &path, &legacy).unwrap() == original);
+        for i in 23..28 {
             args[i] = 65.;
             assert!(process(2, &path, &args).unwrap() != original);
             args[i] = 0.;

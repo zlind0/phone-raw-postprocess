@@ -63,6 +63,8 @@ const labels = [
   "HDR → SDR",
   "清晰度",
   "去朦胧",
+  "饱和度",
+  "自然饱和度",
 ];
 const clean = [...defaults.slice(0, 14), ...identity];
 type Message = (s: string) => void;
@@ -173,7 +175,10 @@ function Editor({
     [zoom, enlarge] = useState(false),
     [cropping, crop] = useState(false),
     [busy, wait] = useState(false);
-  const v = edit.values.length === 14 ? [...edit.values, 0, 0, 0] : edit.values,
+  const v =
+    edit.values.length < defaults.length
+      ? [...edit.values, ...Array(defaults.length - edit.values.length).fill(0)]
+      : edit.values,
     enabled =
       profile?.version === 5 &&
       (edit.enabled ?? profile.after < profile.before);
@@ -357,6 +362,11 @@ function Editor({
             白平衡
           </h4>
           {sliders(1, 2)}
+          <h4>
+            <SwatchBook />
+            色彩
+          </h4>
+          {sliders(17, 18)}
           <h4>
             <Focus />
             细节
