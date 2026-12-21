@@ -1,13 +1,13 @@
 # 光谱 · RAW Studio
 
-在本机双击项目根目录的 **Raw Studio.app** 即可试用。应用在项目目录内启动时会读取根目录的 DNG，也可以选择其他文件夹。已保存的色卡在图库显示校准结果。普通照片的图库缩略图使用手机内嵌预览，进入编辑后使用自己的 RAW 显影，两者的色彩和亮度会不同。
+在本机双击项目根目录的 **Raw Studio.app** 即可试用。应用在项目目录内启动时会读取根目录的 DNG 和佳能 CR3，也可以选择其他文件夹。已保存的色卡在图库显示校准结果。普通照片的图库缩略图使用相机内嵌预览，进入编辑后使用自己的 RAW 显影，两者的色彩和亮度会不同。
 
 ## 用样本试用
 
 1. 点击「导入色卡」，多选 `色卡/` 下的四张新色卡（`IMG20261219172309.dng` 到 `IMG20261219172338.dng`，分别对应 23、14、65、135 mm）。逐张确认 24 个橙色取样框在色块内部，必要时拖动四角，点击「保存校准并继续」。同一机型、镜头、实际焦距和分辨率保留最近一份校准。同一物理镜头优先匹配原分辨率，其次选择像素总数最接近的校准档。例如 8192 × 6144 的 IMG20261203150939.dng 可用 4096 × 3072 的色卡档。跨分辨率时请对比确认显色。点击「N 个镜头已校准」可查看和删除单份校准档。
 2. 点击 IMG20261216102417.dng 或 IMG20261216163513.dng。分别应匹配 23 mm 和 135 mm。切换「镜头校准」单独观察校准效果。「按住对比」暂时关闭所有调色，保留几何调整。
-3. 双击滑杆复位单项。编辑器按 DNG 方向自动转正。「自动水平」根据场景直线估计角度，会自动放大去掉黑边。拖动裁剪框或四角后按「完成」。旋转 90° 会重置裁剪框。
-4. 「导出 JPEG」使用完整 RAW 分辨率渲染，另外写入同名 .jpg.json 参数快照。已有文件不会覆盖。编辑参数和单张照片的校准开关保存在本地 WebView。校准档首次从旧存储迁移到 macOS 的 `~/Library/Application Support/studio.prp.raw/profiles-v1.json`，开发版与打包版共用。保存与删除成功后才更新界面。暂不支持从导出 JSON 回导。原始 DNG 只读。
+3. 双击滑杆复位单项。编辑器按 RAW 方向自动转正。「自动水平」根据场景直线估计角度，会自动放大去掉黑边。拖动裁剪框或四角后按「完成」。旋转 90° 会重置裁剪框。
+4. 「导出 JPEG」使用完整 RAW 分辨率渲染，另外写入同名 .jpg.json 参数快照。已有文件不会覆盖。编辑参数和单张照片的校准开关保存在本地 WebView。校准档首次从旧存储迁移到 macOS 的 `~/Library/Application Support/studio.prp.raw/profiles-v1.json`，开发版与打包版共用。保存与删除成功后才更新界面。暂不支持从导出 JSON 回导。原始 RAW 文件只读。
 
 ## 自动曝光与白平衡
 
@@ -103,4 +103,28 @@ cmake --build .deps/test -j4
 
 ## Android
 
-运行 `./build-android.sh`，可通过 ANDROID_NDK_HOME 指定 NDK，默认 28.2.13676358。已编译 arm64-v8a API 26 共享库 .deps/android-core/librawstudio.so。JNI 入口在 android/bridge.cpp，参数协议见 core/studio.h。两端使用同一份 C++ 源码。Android 当前只提供原生入口，需由宿主传入可读文件路径。尚未验证真机内存、速度和像素一致性。Windows 构建和依赖分发尚未适配。
+用 Android Studio 打开 `android/`。应用支持 Android 11 及以上，使用原生 Java View、MediaStore、系统文件选择器和 JNI。Android 与 desktop 复用 `core/` 的 LibRaw 解码、调色、校平、色卡和几何处理。自动调整使用统计估计。GPU 负责界面合成和部分滑块的即时近似预览，精确渲染和编码走 CPU。LibRaw 启用 OpenMP，OpenCV 使用 pthreads，AVIF 使用 libavif 和多线程 libaom。批量任务按张串行执行，避免同时持有多个全尺寸帧。
+
+### 本地构建
+
+本机使用 JDK 21、Android SDK 35、Build Tools 34.0.0、NDK 27.0.12077973、CMake 3.22.1 和 Git for Windows。将 SDK 路径写入未入库的 `android/local.properties`，例如 `sdk.dir=E\:/AndroidSDK`。Windows 下运行
+
+```powershell
+Set-Location android
+$env:JAVA_HOME="$HOME\.jdks\jbr-21.0.13.1"
+.\gradlew.bat assembleDebug lintDebug
+# 只打包 arm64 手机库
+.\gradlew.bat assembleDebug -Pabi=arm64-v8a
+```
+
+Gradle 在构建前调用 `android/build-native.ps1` 或 Unix 上的 `build-android.sh`，首次构建下载并按 SHA-256 校验缺少的源码，原生依赖缓存在 `.deps/`。Unix 还需要 NASM、Perl、curl、shasum。默认 APK 包含 arm64-v8a 和 x86_64，输出为 `android/build/outputs/apk/debug/RawStudio-debug.apk`。目前只有 Windows 主机和 x86_64 模拟器经过测试。
+
+### 使用与验证
+
+- 授权后默认显示系统图库内的 RAW，可添加系统文件夹。系统图库按拍摄日期筛选，缺少拍摄日期和文件夹来源时使用修改时间。长按多选。返回时自动保存每张图的编辑参数，缩略图缓存默认 512 MiB，按最近使用顺序淘汰。
+- 设置中的「自动曝光与白平衡」默认开启。未编辑照片首次进入编辑器或直接导出时自动测算，单张与批量导出共用结果。已有编辑保持不变。关闭默认开关后，仍可在光线页手动触发。
+- 编辑器底部的图标依次为光线、色彩、HDR、细节、构图、RAW 和校准。组内滑杆直接显示，点右侧数值复位。长按图标可查看名称。
+- 从设置或编辑器的「校准」进入「校准管理」，导入 24 色 RAW 色卡。按相机、镜头和焦距匹配，校准后平均色差下降时默认自动应用。可为每个镜头开关自动应用、替换或移除校准。编辑器中可单独启用、关闭或恢复跟随，并独立选择色卡白平衡与曝光。预览、缩略图和批量导出使用同一套匹配规则。
+- 输出到 `Pictures/RAW Studio/`，默认 JPG、95% 质量、100% 尺寸、最长边不限。分辨率百分比作用于裁剪后的宽高，再受最长边限制。编辑页导出后保留当前照片和选项卡，手动返回相册时更新筛选结果。相册监听系统图库变更，按本应用记录的成片 URI 核对发布状态与文件可读性。回收站内的成片不计入已导出，恢复后会重新计入。JPG 和 AVIF 只要任一成片仍有效，就显示已导出。批量导出时请保持应用在前台。
+- DNG 读取 TIFF/EP 主目录、EXIF 子目录和 GPS，重写方向和尺寸，排除 RAW 传感器数据与缩略图。授权读取原始位置后成片也会携带原有 GPS。其他 RAW 使用 AndroidX ExifInterface，支持范围取决于文件格式。JPEG 的 APP1 有长度限制，过大的 DNG 元数据会报告错误。
+- 安装 Pillow 和 tifffile 后，可用 `python tests/android_exif.py 原片.dng 成片.jpg 成片.avif` 检查本应用生成的文件。检查项包括方向、像素尺寸、相机和镜头、曝光参数及 GPS。

@@ -9,3 +9,6 @@ desktop/src-tauri/gen/
 /Raw Studio.app/
 tmp/
 example_dngs/
+/android/build/
+/android/.gradle/
+/android/local.properties

@@ -1,0 +1,35 @@
+plugins { id 'com.android.application' version '8.7.3' }
+
+android {
+    namespace 'studio.prp.raw'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'studio.prp.raw'
+        minSdk 30
+        targetSdk 35
+        if (project.hasProperty('abi')) ndk { abiFilters project.property('abi') }
+        versionCode 1
+        versionName '0.1'
+    }
+    sourceSets.main.jniLibs.srcDirs = ['../.deps/android-jni']
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+dependencies { implementation 'androidx.exifinterface:exifinterface:1.3.7' }
+
+def buildNative = tasks.register('buildNative', Exec) {
+    inputs.files(fileTree('../core') { include '*.cpp', '*.h', 'CMakeLists.txt' },
+                 'bridge.cpp', 'CMakeLists.txt', 'build-native.ps1', '../build-android.sh')
+    outputs.files('../.deps/android-jni/x86_64/librawstudio.so','../.deps/android-jni/arm64-v8a/librawstudio.so')
+    if (System.getProperty('os.name').startsWith('Windows')) {
+        commandLine 'powershell.exe', '-NoProfile', '-File',
+                    'build-native.ps1', '-Sdk', android.sdkDirectory.absolutePath
+    } else {
+        environment 'ANDROID_SDK_ROOT', android.sdkDirectory.absolutePath
+        commandLine 'bash', '../build-android.sh'
+    }
+}
+tasks.named('preBuild').configure { dependsOn buildNative }
+

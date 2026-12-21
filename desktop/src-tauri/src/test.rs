@@ -1,6 +1,47 @@
 use super::*;
 use serde_json::Value;
 
+#[test]
+fn raw_extensions() {
+    for name in ["a.dng", "b.DNG", "c.cr3", "d.CR3", "e.Cr3"] {
+        assert!(supported_extension(Path::new(name)));
+    }
+    for name in ["a.cr3.jpg", "b.cr2", "c", "d.dng.json"] {
+        assert!(!supported_extension(Path::new(name)));
+    }
+}
+
+fn default_args() -> Vec<f32> {
+    let mut args = vec![0.; 34];
+    for j in [12, 13, 14, 18, 22, 28, 29, 30] {
+        args[j] = 1.;
+    }
+    args[23] = 75.;
+    args[31..].copy_from_slice(&[31., 4., 50.]);
+    args
+}
+
+#[test]
+#[ignore = "set CR3_SAMPLE to an absolute Canon RAW file path"]
+fn cr3_sample() {
+    let file = PathBuf::from(std::env::var_os("CR3_SAMPLE").unwrap());
+    assert!(file.extension().unwrap().eq_ignore_ascii_case("cr3"));
+    assert!(list(file.parent().unwrap().into()).unwrap().contains(&file));
+    let path = file.to_str().unwrap();
+    let meta = String::from_utf8(process(0, path, &[]).unwrap()).unwrap();
+    let fields: Vec<_> = meta.split('\t').collect();
+    assert!(fields[4].parse::<u32>().unwrap() > 0 && fields[5].parse::<u32>().unwrap() > 0);
+    let mut args = default_args();
+    args[31] = 12.; // White balance normalization and AHD
+    let auto: Value = serde_json::from_slice(&process(8, path, &args).unwrap()).unwrap();
+    let values: [f32; 3] = serde_json::from_value(auto["values"].clone()).unwrap();
+    args[..3].copy_from_slice(&values);
+    for op in [1, 2, 3] {
+        let jpeg = process(op, path, &args).unwrap();
+        assert!(jpeg.starts_with(&[0xff, 0xd8]) && jpeg.ends_with(&[0xff, 0xd9]));
+    }
+}
+
 const CARDS: [(&str, &str); 4] = [
     ("色卡/IMG20261219172309.dng", "23 mm"),
     ("色卡/IMG20261219172319.dng", "14 mm"),
@@ -172,21 +213,15 @@ fn landscape() {
 fn auto_samples() {
     let dir = source(".deps/auto");
     fs::create_dir_all(&dir).unwrap();
-    let mut files: Vec<_> = fs::read_dir(source("example_dngs"))
+    let files: Vec<_> = list(source("example_dngs").into())
         .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| dng(p))
+        .into_iter()
+        .filter(|p| p.extension().unwrap().eq_ignore_ascii_case("dng"))
         .collect();
-    files.sort();
     assert!(!files.is_empty());
     for (i, file) in files.iter().enumerate() {
         let path = file.to_str().unwrap();
-        let mut args = vec![0.; 34];
-        for j in [12, 13, 14, 18, 22, 28, 29, 30] {
-            args[j] = 1.;
-        }
-        args[23] = 75.;
-        args[31..].copy_from_slice(&[31., 4., 50.]);
+        let mut args = default_args();
         let before = process(2, path, &args).unwrap();
         let start = std::time::Instant::now();
         let auto = process(8, path, &args).unwrap();

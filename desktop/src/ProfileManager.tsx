@@ -97,7 +97,7 @@ export function ProfileManager({
         <h1 id="delete-title">删除 {profiles[key]?.mm} 校准档？</h1>
         <p>
           {profiles[key]?.path.split(/[\\/]/).pop()}{" "}
-          对应的校准数据将从本机移除。原始 DNG 和已导出的照片会保留。
+          对应的校准数据将从本机移除。原始 RAW 和已导出的照片会保留。
         </p>
         {error && <p className="warn">{error}</p>}
         <div className="row">

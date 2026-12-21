@@ -617,8 +617,9 @@ static string autoAdjust(const Frame &f, const float *input, int options,
          to_string(int(wb[1])) + "]}";
 }
 
-extern "C" int studio(int op, const char *path, const float *a, size_t n,
-                      void (*send)(void *, const void *, size_t), void *ctx) {
+static int processImage(int op, const char *path, const float *a, size_t n,
+                        void (*send)(void *, const void *, size_t), void *ctx,
+                        int percent, int longest, StudioPixels encode) {
   auto text = [&](const string &s) { send(ctx, s.data(), s.size()); };
   try {
     if (op == 0) {
@@ -693,6 +694,16 @@ extern "C" int studio(int op, const char *path, const float *a, size_t n,
         return 0;
       }
     }
+    if (encode) {
+      double scale = clamp(percent, 1, 100) / 100.;
+      if (longest > 0)
+        scale = min(scale, double(longest) / max(image.rows, image.cols));
+      if (scale < 1)
+        resize(image, image, Size(max(1, cvRound(image.cols * scale)),
+                                  max(1, cvRound(image.rows * scale))), 0, 0, INTER_AREA);
+      encode(ctx, image.data, image.cols, image.rows, image.step);
+      return 0;
+    }
     auto bytes = jpeg(image, op == 3 ? 97 : op == 1 ? 82 : 93,
                       op == 1 ? TJSAMP_420 : TJSAMP_444);
     send(ctx, bytes.data(), bytes.size());
@@ -704,4 +715,15 @@ extern "C" int studio(int op, const char *path, const float *a, size_t n,
     text("RAW 处理失败");
     return -1;
   }
+}
+
+int studio(int op, const char *path, const float *a, size_t n,
+           void (*send)(void *, const void *, size_t), void *ctx) {
+  return processImage(op, path, a, n, send, ctx, 100, 0, nullptr);
+}
+
+int studio_export(const char *path, const float *a, size_t n, int percent,
+                  int longest, StudioPixels encode,
+                  void (*error)(void *, const void *, size_t), void *ctx) {
+  return processImage(3, path, a, n, error, ctx, percent, longest, encode);
 }

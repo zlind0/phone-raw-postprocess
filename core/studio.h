@@ -26,6 +26,11 @@ extern "C" {
 // normalization, AHD and single-plane WarpRectilinear. Legacy calls use 0.
 int studio(int op, const char *path, const float *args, size_t count,
            void (*receive)(void *, const void *, size_t), void *context);
+// Render directly into an encoder. RGB8 is valid only during the callback.
+typedef void (*StudioPixels)(void *, const unsigned char *, int, int, size_t);
+int studio_export(const char *path, const float *args, size_t count,
+                  int percent, int longest, StudioPixels encode,
+                  void (*error)(void *, const void *, size_t), void *context);
 #ifdef __cplusplus
 }
 #endif

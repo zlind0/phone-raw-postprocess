@@ -8,6 +8,7 @@ export const initialQuad = [0.1, 0.1, 0.9, 0.1, 0.9, 0.9, 0.1, 0.9];
 export type Photo = {
   path: string;
   name: string;
+  format: string;
   model: string;
   lens: string;
   key: string;
@@ -61,6 +62,7 @@ export function parseMeta(path: string, text: string): Photo {
   return {
     path,
     name: path.split(/[\\/]/).pop()!,
+    format: path.slice(path.lastIndexOf(".") + 1).toUpperCase(),
     model,
     lens,
     mm: (+eq ? eq : focal) + " mm",

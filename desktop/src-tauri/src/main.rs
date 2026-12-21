@@ -27,17 +27,19 @@ extern "C" fn collect(ctx: *mut c_void, data: *const u8, n: usize) {
         (*(ctx as *mut Vec<u8>)).extend_from_slice(std::slice::from_raw_parts(data, n));
     }
 }
-fn dng(path: &Path) -> bool {
+const RAW_EXTENSIONS: &[&str] = &["dng", "cr3"];
+
+fn supported_extension(path: &Path) -> bool {
     path.extension()
-        .is_some_and(|s| s.eq_ignore_ascii_case("dng"))
-        && path.is_file()
+        .is_some_and(|s| RAW_EXTENSIONS.iter().any(|ext| s.eq_ignore_ascii_case(ext)))
 }
 fn process(op: i32, path: &str, args: &[f32]) -> Result<Vec<u8>, String> {
-    if !dng(Path::new(path))
+    if !supported_extension(Path::new(path))
+        || !Path::new(path).is_file()
         || !(0..=9).contains(&op)
         || args.iter().any(|v| !v.is_finite() || v.abs() > 100.)
     {
-        return Err("DNG 路径或编辑参数无效".into());
+        return Err("RAW 路径或编辑参数无效".into());
     }
     let name = CString::new(path).map_err(|e| e.to_string())?;
     let mut bytes = Vec::<u8>::new();
@@ -73,14 +75,14 @@ fn list(dir: PathBuf) -> Result<Vec<PathBuf>, String> {
         .map_err(|e| e.to_string())?
         .flatten()
         .map(|f| f.path())
-        .filter(|p| dng(p))
+        .filter(|p| supported_extension(p) && p.is_file())
         .collect();
     paths.sort();
     Ok(paths)
 }
 #[tauri::command]
 async fn choose(mode: String) -> Result<Vec<PathBuf>, String> {
-    let dialog = rfd::AsyncFileDialog::new().add_filter("Digital Negative", &["dng", "DNG"]);
+    let dialog = rfd::AsyncFileDialog::new().add_filter("RAW (DNG, CR3)", RAW_EXTENSIONS);
     Ok(match mode.as_str() {
         "start" => {
             let cwd = std::env::current_dir().map_err(|e| e.to_string())?;

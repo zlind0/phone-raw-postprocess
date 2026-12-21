@@ -71,13 +71,12 @@ const labels = [
   "局部对比度",
 ];
 const rawControls = [
-  ["DNG 基准曝光", "按原片记录的正负 EV 调整曝光"],
-  ["相机色调曲线", "使用 DNG 内嵌曲线调整亮度，无曲线时保留原有色调"],
+  ["DNG 基准曝光", "按原片记录的正负 EV 调整曝光", true],
+  ["相机色调曲线", "使用 DNG 内嵌曲线调整亮度，无曲线时保留原有色调", true],
   ["白平衡增益归一化", "根据白平衡增益计算基础曝光，关闭后固定为 +1.25 EV"],
   ["高质量去马赛克", "使用 AHD，首次预览较慢。关闭后使用双线性插值"],
-  ["DNG 镜头畸变校正", "应用单平面 WarpRectilinear 指令，无有效形变时保持原图"],
-];
-const allRaw = (1 << rawControls.length) - 1;
+  ["DNG 镜头畸变校正", "应用单平面 WarpRectilinear 指令，无有效形变时保持原图", true],
+] as const;
 const clean = [...defaults.slice(0, 14), ...identity];
 type Message = (s: string) => void;
 // One observer for every tile keeps large libraries cheap to mount.
@@ -198,7 +197,12 @@ function Editor({
       (edit.enabled ?? profile.after < profile.before);
   const reference = profile?.version === 5 && profile.path === p.path;
   const useNeutral = edit.useNeutral ?? reference;
-  const raw = edit.rawOptions ?? allRaw;
+  const allRaw = rawControls.reduce<number>(
+    (mask, [, , dngOnly], i) =>
+      dngOnly && p.format !== "DNG" ? mask : mask | (1 << i),
+    0,
+  );
+  const raw = (edit.rawOptions ?? allRaw) & allRaw;
   const args = renderArgs(v, profile, useNeutral, enabled, raw);
   const [analyzing, setAnalyzing] = useState(fresh && !reference);
   const cancel = useRef<(() => void) | undefined>(undefined);
@@ -313,7 +317,7 @@ function Editor({
           />
           <footer>
             <span>
-              {p.w} × {p.h}　DNG
+              {p.w} × {p.h}　{p.format}
             </span>
             {analyzing ? (
               <span><LoaderCircle className="spin" />自动分析中</span>
@@ -415,7 +419,7 @@ function Editor({
               <button className="text" onClick={() => save({ ...edit, rawOptions: allRaw })}>全部开启</button>
               <button className="text" onClick={() => save({ ...edit, rawOptions: 0 })}>切回旧版</button>
             </div>
-            {rawControls.map(([label, hint], i) => (
+            {rawControls.map(([label, hint], i) => !(allRaw & (1 << i)) ? null : (
               <label key={label} title={hint}>
                 {label}
                 <input type="checkbox" checked={!!(raw & (1 << i))}
@@ -684,7 +688,7 @@ function App() {
     try {
       const paths = await invoke<string[]>("choose", { mode });
       if (!paths.length) {
-        if (mode === "folder") msg("未选择目录或目录中没有 DNG");
+        if (mode === "folder") msg("未选择目录或目录中没有 DNG 或 CR3");
         return;
       }
       const replace = mode === "folder" || mode === "start";
@@ -718,7 +722,7 @@ function App() {
       if (failed)
         msg(
           failed +
-            " 张 DNG 读取失败" +
+            " 张 RAW 读取失败" +
             (failed === 1 && firstError ? " · " + firstError : ""),
         );
       if (!items.length) return;
@@ -908,7 +912,7 @@ function App() {
                 {loading ? <LoaderCircle className="spin" /> : <Grid2X2 />}
                 {loading && progress.total
                   ? `正在读取 ${progress.done} / ${progress.total}`
-                  : `${filtered.length} 张 DNG`}
+                  : `${filtered.length} 张 RAW`}
               </span>
             </div>
             <div className="gallery">
@@ -916,7 +920,7 @@ function App() {
                 <button className="tile" key={p.path} onClick={() => enter(p)}>
                   <div className="photo">
                     <Thumb p={p} onError={msg} profile={profiles[p.key]} />
-                    <em>DNG</em>
+                    <em>{p.format}</em>
                     {matchKey(profiles, p.key) && (
                       <span title="已匹配校准档">
                         <SwatchBook />
@@ -936,7 +940,7 @@ function App() {
             {!photos.length && !loading && (
               <div className="empty">
                 <ImagePlus size={42} />
-                <h2>打开你的 DNG 照片</h2>
+                <h2>打开 DNG 或 CR3 照片</h2>
                 <p>选择一个文件夹，或导入不同镜头拍摄的色卡。</p>
                 <button onClick={() => pick("folder")}>
                   <FolderOpen />
