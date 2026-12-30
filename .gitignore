@@ -4,6 +4,8 @@ target/
 dist/
 *.dng
 *.DNG
+*.cr3
+*.CR3
 .DS_Store
 desktop/src-tauri/gen/
 /Raw Studio.app/
