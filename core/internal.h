@@ -6,6 +6,13 @@
 #include <mutex>
 #include <memory>
 
+inline bool nearClip(cv::Vec3f p, cv::Vec3f white) {
+  for (int c = 0; c < 3; ++c)
+    if (p[c] >= .975f * white[c])
+      return true;
+  return false;
+}
+
 struct GuideCache {
   std::mutex lock;
   cv::Matx33f matrix{};
@@ -18,6 +25,8 @@ struct Frame {
   dng::Profile profile;
   cv::Vec3f wb{};
   cv::Matx33f cm[2]{};
+  cv::Vec3f white{1, 1, 1}; // measured channel limits in camera RGB
+  cv::Mat clipped; // pre-recovery coverage, only needed for chart sampling
   float wbWhite = 1;
   float baseline = 0;
   std::shared_ptr<GuideCache> tone;

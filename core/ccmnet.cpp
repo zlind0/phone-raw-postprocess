@@ -56,7 +56,7 @@ struct Predictor {
 // A dominant surface can pull the learned illuminant away from a smaller
 // diffuse white. Check for a coherent near-neutral highlight cluster before
 // trusting a large departure from the camera prior.
-static Vec2f anchorWhite(const Mat &balanced, Vec2f prediction) {
+static Vec2f anchorWhite(const Mat &balanced, Vec3f white, Vec2f prediction) {
   std::vector<Vec3f> votes;
   for (int y = 0; y < balanced.rows; ++y) {
     const auto *row = balanced.ptr<Vec3f>(y);
@@ -64,7 +64,7 @@ static Vec2f anchorWhite(const Mat &balanced, Vec2f prediction) {
       Vec3f p = row[x];
       float lo = std::min({p[0], p[1], p[2]});
       float hi = std::max({p[0], p[1], p[2]});
-      if (lo < .025f || hi > 1.45f * lo || hi > .95f)
+      if (lo < .025f || hi > 1.45f * lo || nearClip(p, white))
         continue;
       votes.emplace_back(lo, log2f(p[2] / p[0]) / .016f,
                          log2f(p[0] * p[2] / (p[1] * p[1])) / .012f);
@@ -120,6 +120,8 @@ bool ccmWhite(const Frame &frame, Vec2f &wb) {
         auto row = raw.ptr<Vec3f>(y);
         for (int x = 0; x < raw.cols; ++x) {
           Vec3f p = row[x], edge{};
+          if (nearClip(balanced.at<Vec3f>(y, x), frame.white))
+            continue;
           for (int dy = 0; dy < 3; ++dy) {
             auto neighbors = border.ptr<Vec3f>(y + dy) + x;
             for (int dx = 0; dx < 3; ++dx) {
@@ -156,7 +158,7 @@ bool ccmWhite(const Frame &frame, Vec2f &wb) {
   float b = uv[1] / logf(2.f) - log2f(gains[2] / gains[1]);
   if (!std::isfinite(r + b))
     return false;
-  wb = anchorWhite(balanced, Vec2f((r - b) / .016f, -(r + b) / .012f));
+  wb = anchorWhite(balanced, frame.white, Vec2f((r - b) / .016f, -(r + b) / .012f));
   return true;
 }
 

@@ -199,12 +199,13 @@ function Editor({
       (edit.enabled ?? profile.after < profile.before);
   const reference = profile?.version === 5 && profile.path === p.path;
   const useNeutral = edit.useNeutral ?? reference;
+  const chartExposure = profile?.version === 5 && useNeutral;
   const allRaw = rawControls.reduce<number>(
     (mask, [, , dngOnly], i) =>
       dngOnly && p.format !== "DNG" ? mask : mask | (1 << i),
     0,
   );
-  const raw = (edit.rawOptions ?? allRaw) & allRaw;
+  const raw = (edit.rawOptions ?? (reference ? 0 : allRaw)) & allRaw;
   const args = renderArgs(v, profile, useNeutral, enabled, raw);
   const [analyzing, setAnalyzing] = useState(fresh && !reference);
   const cancel = useRef<(() => void) | undefined>(undefined);
@@ -428,10 +429,11 @@ function Editor({
               <label key={label} title={hint}>
                 {label}
                 <input type="checkbox" checked={!!(raw & (1 << i))}
+                  disabled={chartExposure && (i === 0 || i === 2)}
                   onChange={() => save({ ...edit, rawOptions: raw ^ (1 << i) })} />
               </label>
             ))}
-            <small>仅应用原片中可用的校正数据。悬停查看说明。</small>
+            <small>{chartExposure ? "色卡曝光已接管基准曝光与白平衡增益归一化，关闭色卡曝光后恢复原设置。" : "仅应用原片中可用的校正数据。悬停查看说明。"}</small>
           </details>
           <h4>
             <Sun />

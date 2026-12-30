@@ -4,6 +4,7 @@
 #include <shellapi.h>
 #endif
 #include <chrono>
+#include <cmath>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -69,6 +70,34 @@ int main(int argc, char **argv) {
     try {
       const char *path = args[i].c_str();
       cout << path << " " << run(0, path) << endl;
+      if (getenv("CHECK_AUTO")) {
+        auto params = base;
+        if (params.size() < 32)
+          throw runtime_error("CHECK_AUTO requires RAW_OPTIONS or full STUDIO_ARGS");
+        auto auto1 = run(8, path, params);
+        if (auto1 != run(8, path, params))
+          throw runtime_error("inconsistent auto result");
+        const string key = "\"values\":[";
+        auto open = auto1.find(key);
+        if (open == string::npos)
+          throw runtime_error("auto JSON missing values");
+        istringstream in(auto1.substr(open + key.size()));
+        float values[3];
+        char comma;
+        for (int k = 0; k < 3; ++k)
+          if (!(in >> values[k] >> comma) || comma != (k == 2 ? ']' : ','))
+            throw runtime_error("invalid auto values");
+        for (int k = 0; k < 3; k++)
+          if (!isfinite(values[k]) ||
+              (k == 0 ? fabs(values[k]) > 1.5 : fabs(values[k]) > 100))
+            throw runtime_error("auto value out of range");
+        cout << auto1 << endl;
+        for (int k = 0; k < 3; k++)
+          params[k] = values[k];
+        auto stem = to_string(i + 1);
+        ofstream(stem + ".jpg", ios::binary) << run(2, path, params);
+        continue;
+      }
       if (getenv("BENCH_TILE")) {
         using clock = chrono::steady_clock;
         using ms = chrono::duration<double, milli>;

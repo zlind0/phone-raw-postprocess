@@ -11,6 +11,7 @@
 #undef small
 #endif
 #include <algorithm>
+#include <array>
 #include <cmath>
 #ifndef __ANDROID__
 #include <filesystem>
@@ -52,9 +53,157 @@ static string metadata(const char *path) {
       << (s.flip & 4 ? s.width : s.height) << '\t' << d.other.aperture;
   return out.str();
 }
-static Frame decode(const char *path, int maxSide, int options) {
+// LibRaw has subtracted black and applied WB at this point, but has not
+// interpolated the mosaic. Sparse highlights fall back to metadata.
+class HighlightRaw : public LibRaw {
+public:
+  Vec3f white{1, 1, 1};
+  Mat *chartMask = nullptr;
+  static constexpr float clippedFraction = .995f;
+
+private:
+  static constexpr int bins = 1024;
+  using Histogram = std::array<unsigned, bins + 2>;
+
+  static float plateau(const Histogram &h) {
+    // Accept a sharp pile-up above half the declared white only if the
+    // upper tail is nearly empty. Never normalize to the brightest sample.
+    unsigned above = h[bins + 1];
+    for (int i = bins - 1; i >= bins / 2 + 4; --i) {
+      unsigned peak = h[i - 1] + h[i] + h[i + 1];
+      unsigned below = h[i - 4] + h[i - 3] + h[i - 2];
+      if (peak >= 64 && peak > 5 * below && peak > 10 * above)
+        return i >= bins - 4 ? 1.f : (i - .5f) / bins;
+      above += h[i + 1];
+    }
+    return 1.f;
+  }
+
+  void scale_colors_loop(float gains[4]) override {
+    LibRaw::scale_colors_loop(gains);
+    const auto &d = imgdata;
+    if (d.idata.filters <= 1000 || d.idata.colors != 3)
+      return;
+    Histogram hist[4]{};
+    Vec4f limits = Vec4f::all(1);
+    for (int c = 0; c < 4; ++c) {
+      float nominal = d.color.pre_mul[c];
+      if (nominal > 0 && nominal <= 1)
+        limits[c] = nominal;
+    }
+    const size_t count = size_t(d.sizes.iwidth) * d.sizes.iheight;
+    // Odd stride samples both Bayer phases also in full-size mode.
+    for (size_t i = 0; i < count; i += 7)
+      for (int c = 0; c < 4; ++c) {
+        unsigned v = d.image[i][c];
+        float limit = limits[c] * 65535.f;
+        if (v >= .5f * limit)
+          ++hist[c][int(min(float(bins + 1), v * bins / limit))];
+      }
+    for (int c = 0; c < 4; ++c)
+      limits[c] *= plateau(hist[c]);
+    white = Vec3f(limits[0], limits[1], limits[2]);
+    // Some modes leave the fourth plane empty. Combine only observed
+    // green peaks for the three-channel image.
+    if (limits[3] < d.color.pre_mul[3])
+      white[1] = min(white[1], limits[3]);
+    if (chartMask && d.params.half_size) {
+      // Each packed pixel still holds the four individual sensor sites.
+      // Capture clipping here, before LibRaw averages the two greens.
+      Mat packed(d.sizes.iheight, d.sizes.iwidth, CV_16UC4, d.image);
+      Vec4f end = limits * (65535.f * clippedFraction);
+      inRange(packed, Scalar::all(0), Scalar(end), *chartMask);
+      bitwise_not(*chartMask, *chartMask);
+    }
+  }
+};
+
+static float smooth(float t) {
+  t = clamp(t, 0.f, 1.f);
+  return t * t * (3.f - 2.f * t);
+}
+
+static void recoverHighlights(Mat &linear, Vec3f white, bool half) {
+  // The channel with the least headroom depends on the illuminant.
+  int first = white[0] < white[1] ? 0 : 1;
+  if (white[2] < white[first])
+    first = 2;
+  const int left = (first + 1) % 3, right = (first + 2) % 3;
+  // A small immutable guide keeps the search radius consistent across
+  // resolutions and avoids reading pixels being reconstructed in parallel.
+  Mat guide;
+  // Sample, rather than average, so clipped points cannot masquerade
+  // as valid chromaticity when mixed with shadows at an edge.
+  int step = half ? 3 : 6;
+  resize(linear, guide,
+         Size((linear.cols + step - 1) / step, (linear.rows + step - 1) / step),
+         0, 0, INTER_NEAREST);
+  parallel_for_(Range(0, linear.rows), [&](const Range &rows) {
+    for (int y = rows.start; y < rows.end; ++y) {
+      auto row = linear.ptr<Vec3w>(y);
+      for (int x = 0; x < linear.cols; ++x) {
+        auto &v = row[x];
+        if (v[first] < .975f * white[first])
+          continue;
+        float mean = .5f * (v[left] + v[right]);
+        if (mean <= v[first])
+          continue;
+        float weight = smooth((v[first] / white[first] - .975f) / .02f) *
+                       smooth((min(v[left], v[right]) / white[first] - .60f) * 5.f);
+        if (weight == 0)
+          continue;
+        float second = max(v[left] / white[left], v[right] / white[right]);
+        float multi = smooth((second - .85f) / .145f);
+        float neutral = smooth((mean / white[first] - 1.f) * 2.f);
+        float recovered = mean;
+        if (multi < 1) {
+          // Estimate the missing channel from nearby unclipped samples
+          // with similar chromaticity. Avoid borrowing across colour edges.
+          float fraction = v[left] / (2 * mean);
+          float total = 0, sum = 0;
+          float gx = float(x) * guide.cols / linear.cols;
+          float gy = float(y) * guide.rows / linear.rows;
+          for (int j = max(0, cvRound(gy) - 2);
+               j <= min(guide.rows - 1, cvRound(gy) + 2); ++j) {
+            for (int i = max(0, cvRound(gx) - 2);
+                 i <= min(guide.cols - 1, cvRound(gx) + 2); ++i) {
+              auto n = guide.at<Vec3w>(j, i);
+              if (n[first] < .45f * white[first] || n[first] > .94f * white[first] ||
+                  n[left] > .95f * white[left] || n[right] > .95f * white[right])
+                continue;
+              float pairSum = n[left] + n[right];
+              if (pairSum < white[first] * .6f)
+                continue;
+              float match = smooth(1 - abs(n[left] / pairSum - fraction) * 20);
+              float w = match / (1 + (gx - i) * (gx - i) + (gy - j) * (gy - j));
+              total += w;
+              sum += w * 2 * n[first] / pairSum;
+            }
+          }
+          // Fade the estimate as a second channel clips. A noisy
+          // neighbourhood must not reintroduce a large channel deficit.
+          float confidence =
+              smooth(total * .5f) * (1 - multi) * (1 - .75f * neutral);
+          float ratio = clamp(sum / max(total, .001f), .975f, 1.12f);
+          recovered += confidence * (max(float(v[first]), mean * ratio) - mean);
+          neutral *= 1 - confidence;
+        }
+        // With two clipped channels preserve the last channel's texture.
+        float remaining = white[left] > white[right] ? v[left] : v[right];
+        float extra =
+            multi * .5f * max(0.f, remaining - min(white[left], white[right]));
+        v[first] = saturate_cast<ushort>(v[first] + weight * (recovered + extra - v[first]));
+        for (int c : {left, right})
+          v[c] = saturate_cast<ushort>(v[c] + weight * max(multi, neutral) *
+                                                  (mean + extra - v[c]));
+      }
+    }
+  });
+}
+
+static Frame decode(const char *path, int maxSide, int options, bool chart) {
   Frame f;
-  LibRaw raw;
+  HighlightRaw raw;
   raw.set_exifparser_handler(dng::Profile::read, &f.profile);
   check(openRaw(raw, path));
   auto &d = raw.imgdata;
@@ -74,6 +223,7 @@ static Frame decode(const char *path, int maxSide, int options) {
   check(raw.unpack());
   // Half-size processing clears filters during interpolation.
   const bool bayer = d.idata.filters > 1000 && d.idata.colors == 3;
+  if (chart) raw.chartMask = &f.clipped;
   check(raw.dcraw_process());
   const float ev = d.color.dng_levels.baseline_exposure;
   if (std::isfinite(ev) && std::abs(ev) < 10)
@@ -93,58 +243,35 @@ static Frame decode(const char *path, int maxSide, int options) {
     throw runtime_error("不支持的 RAW 通道或尺寸");
   Mat linear(h, w, CV_16UC3);
   check(raw.copy_mem_image(linear.data, linear.step, 0));
-  // highlight=1 normalizes WB gains to the largest gain. Green can hit
-  // sensor white well below 65535 in this white-balanced buffer.
-  const float greenWhite = d.color.pre_mul[1] * 65535.f;
-  const float redWhite = d.color.pre_mul[0] * 65535.f;
-  const float blueWhite = d.color.pre_mul[2] * 65535.f;
-  if (bayer && greenWhite > 0 && greenWhite < min(redWhite, blueWhite)) {
-    parallel_for_(Range(0, h), [&](const Range &rows) {
-      for (int y = rows.start; y < rows.end; ++y) {
-        auto row = linear.ptr<Vec3w>(y);
-        for (int x = 0; x < w; ++x) {
-          auto &v = row[x];
-          if (v[1] < .98f * greenWhite)
-            continue;
-          // Green clips first. In cool highlights red can still be below
-          // green white when blue is well above it. Requiring both to
-          // exceed white leaves a magenta band at the clipping boundary.
-          float mean = .5f * (v[0] + v[2]);
-          if (mean <= v[1])
-            continue;
-          auto smooth = [](float t) {
-            t = clamp(t, 0.f, 1.f);
-            return t * t * (3.f - 2.f * t);
-          };
-          float weight = smooth((v[1] / greenWhite - .98f) * 50.f) *
-                         smooth((min(v[0], v[2]) / greenWhite - .60f) * 5.f);
-          float second = max(v[0] / redWhite, v[2] / blueWhite);
-          float multi = smooth((second - .85f) / .15f);
-          // When two channels saturate, carry the remaining channel's
-          // texture into the neutral highlight instead of flattening it.
-          float lowerWhite = min(redWhite, blueWhite);
-          float remaining = redWhite > blueWhite ? v[0] : v[2];
-          mean += multi * .5f * max(0.f, remaining - lowerWhite);
-          float neutral = weight * max(multi, smooth((mean / greenWhite - 1.f) * 2.f));
-          v[1] = saturate_cast<ushort>(v[1] + weight * (mean - v[1]));
-          for (int c : {0, 2})
-            v[c] = saturate_cast<ushort>(v[c] + neutral * (mean - v[c]));
-        }
-      }
-    });
-  }
-  if (bayer && greenWhite > 0)
-    f.wbWhite = min({greenWhite, redWhite, blueWhite}) / 65535.f;
+  const bool half = p.half_size;
+  f.white = raw.white;
   raw.recycle();
+  if (bayer)
+    f.wbWhite = min({f.wb[0], f.wb[1], f.wb[2]});
+  auto orient = [flip](Mat &image) {
+    if (flip & 2) cv::flip(image, image, 0);
+    if (flip & 1) cv::flip(image, image, 1);
+    if (flip & 4) transpose(image, image);
+  };
+  if (!f.clipped.empty())
+    orient(f.clipped);
+  if (chart && f.clipped.size() != linear.size()) {
+    // Linear RAW or a decoder that changed geometry after unpacking.
+    Vec3f limit = f.white * (65535.f * HighlightRaw::clippedFraction);
+    inRange(linear, Scalar::all(0), Scalar(limit[0], limit[1], limit[2]), f.clipped);
+    bitwise_not(f.clipped, f.clipped);
+  } else if (!chart && bayer && f.wbWhite > 0) {
+    recoverHighlights(linear, f.white * 65535.f, half);
+  }
   if (warp) {
     f.profile.correct(linear);
-    if (flip & 2) cv::flip(linear, linear, 0);
-    if (flip & 1) cv::flip(linear, linear, 1);
-    if (flip & 4) transpose(linear, linear);
+    orient(linear);
   }
   if (maxSide && max(w, h) > maxSide) {
     double scale = double(maxSide) / max(w, h);
     resize(linear, linear, {}, scale, scale, INTER_AREA);
+    if (chart)
+      resize(f.clipped, f.clipped, linear.size(), 0, 0, INTER_AREA);
   }
   linear.convertTo(f.pixels, CV_32F, 1. / 65535);
   return f;
@@ -257,7 +384,7 @@ color::Correction::Correction(const Matx33f &rgb, const float *a,
                               size_t count) {
   scale =
       Vec3f(exp2f(a[1] * .008f), exp2f(a[2] * .006f), exp2f(-a[1] * .008f)) *
-      exp2f(a[0] + 1.25f);
+      exp2f(a[0]);
   if (count == color::args) {
     for (int c = 0; c < 3; c++) {
       float gain = a[color::baseArgs + c];
@@ -279,6 +406,7 @@ static shared_ptr<const Frame> cachedFrame(const char *path, int options, int op
     mutex lock;
     string path;
     int mode = 0, maxSide = 0;
+    bool chart = false;
     shared_ptr<const Frame> frame;
 #ifndef __ANDROID__
     filesystem::file_time_type modified{};
@@ -287,8 +415,9 @@ static shared_ptr<const Frame> cachedFrame(const char *path, int options, int op
   static Cache frames[2];
   auto &cache = frames[preview];
   lock_guard<mutex> guard(cache.lock);
-  int mode = options & (dng::AHD | dng::Lens);
-  bool stale = cache.path != path || cache.mode != mode ||
+  const bool chart = op == 4 || op == 5;
+  int mode = chart ? 0 : options & (dng::AHD | dng::Lens);
+  bool stale = cache.path != path || cache.mode != mode || cache.chart != chart ||
                cache.maxSide != maxSide || !cache.frame;
 #ifndef __ANDROID__
   error_code ec;
@@ -297,11 +426,12 @@ static shared_ptr<const Frame> cachedFrame(const char *path, int options, int op
 #endif
   if (!stale) return cache.frame;
   cache.frame.reset(); // Release the previous large buffer before decoding.
-  auto fresh = make_shared<Frame>(decode(path, maxSide, mode));
+  auto fresh = make_shared<Frame>(decode(path, maxSide, mode, chart));
   fresh->tone = make_shared<GuideCache>();
   if (op != 3 && fresh->pixels.total() * fresh->pixels.elemSize() <= 768ull * 1024 * 1024) {
     cache.path = path;
     cache.mode = mode;
+    cache.chart = chart;
     cache.maxSide = maxSide;
 #ifndef __ANDROID__
     cache.modified = modified;
@@ -357,11 +487,17 @@ static void fitGamut(float *c, float y) {
 static Mat render(const Frame &f, const float *a, size_t count, int options,
                   float compression, float contrast, int samplesPerUnit = 8192) {
   color::Correction matrix(f.rgb, a, count);
-  bool baseline = options & dng::Baseline;
-  if ((options & dng::Normalize) && f.wbWhite > 0)
-    matrix.linear *= exp2f(-1.25f) / f.wbWhite;
-  if (baseline)
-    matrix.linear *= exp2f(f.baseline);
+  // A V5 neutral already encodes both chart white balance and exposure.
+  // Never stack the camera's exposure defaults on top of that measurement.
+  bool chart = count == color::args && Vec3f(a + color::baseArgs) != Vec3f::all(1);
+  float base = color::legacyExposure();
+  if (!chart) {
+    if ((options & dng::Normalize) && f.wbWhite > 0)
+      base = 1.f / f.wbWhite;
+    if (options & dng::Baseline)
+      base *= exp2f(f.baseline);
+  }
+  matrix.linear *= base;
   Vec<float, 5> controls(a[23] / 100, a[24] / 100, a[25] / 100,
                          compression, contrast);
   auto compute = [&] {
@@ -490,7 +626,11 @@ static string level(const Mat &image) {
 }
 // Estimate a residual in the slider basis, since LibRaw already applied
 // as-shot WB. Near-neutral surfaces and neutral edges vote independently.
-static Vec2f residualWhite(const Mat &pixels, const Vec3f &neutral) {
+static Vec2f residualWhite(const Frame &frame, const Vec3f &neutral) {
+  const Mat &pixels = frame.pixels;
+  // Evaluate signal strength relative to WB headroom, not the brightest
+  // possible 16-bit code. Exclude both ends of clipped edges.
+  float scale = 1.f / max(frame.wbWhite, 1.e-6f);
   Vec2f sums[2] = {};
   float weights[2] = {};
   auto vote = [&](Vec3f c, int group) {
@@ -505,11 +645,13 @@ static Vec2f residualWhite(const Mat &pixels, const Vec3f &neutral) {
   for (int y = 1; y < pixels.rows; y++)
     for (int x = 1; x < pixels.cols; x++) {
       Vec3f p = pixels.at<Vec3f>(y, x);
-      if (max({p[0], p[1], p[2]}) >= .97f)
+      if (nearClip(p, frame.white))
         continue;
-      vote(p.mul(neutral), 0);
+      vote(p.mul(neutral) * scale, 0);
       for (auto q : {pixels.at<Vec3f>(y - 1, x), pixels.at<Vec3f>(y, x - 1)}) {
-        Vec3f d = (p - q).mul(neutral);
+        if (nearClip(q, frame.white))
+          continue;
+        Vec3f d = (p - q).mul(neutral) * scale;
         vote(d[1] < 0 ? -d : d, 1);
       }
     }
@@ -517,8 +659,11 @@ static Vec2f residualWhite(const Mat &pixels, const Vec3f &neutral) {
   float n = float(pixels.total());
   Vec2f surface = sums[0] / (weights[0] + .08f * n);
   Vec2f edge = sums[1] / (weights[1] + .025f * n);
-  Vec2f wb = (surface * .45f + edge * .55f) *
-             (1.f / (1.f + float(norm(surface - edge)) / 18.f));
+  // A uniform coloured wall supplies many surface votes but very little
+  // independent evidence from edges. Prefer the camera WB in that case.
+  float support = min(weights[0] / (.08f * n), weights[1] / (.025f * n));
+  float agreement = 1.f / (1.f + float(norm(surface - edge)) / 18.f);
+  Vec2f wb = (surface + edge) * (.5f * smooth(support) * agreement);
   return {roundf(clamp(wb[0], -16.f, 16.f)), roundf(clamp(wb[1], -12.f, 12.f))};
 }
 
@@ -545,7 +690,7 @@ static string autoAdjust(const Frame &f, const float *input, int options,
     wb[0] = roundf(clamp(wb[0], -100.f, 100.f));
     wb[1] = roundf(clamp(wb[1], -100.f, 100.f));
   } else {
-    wb = residualWhite(proxy.pixels, neutral);
+    wb = residualWhite(proxy, neutral);
   }
   a[0] = 0;
   a[1] = wb[0];
@@ -572,16 +717,28 @@ static string autoAdjust(const Frame &f, const float *input, int options,
         ++i;
       return float(i);
     };
-    return Vec2f(.6f * percentile(.5f) + .4f * percentile(.75f), percentile(.98f));
+    return Vec4f(percentile(.10f), percentile(.50f), percentile(.90f),
+                 percentile(.98f));
   };
   Mat preview = simulate(0);
-  Vec2f base = meter(preview);
-  float mid = base[0], bright = base[1];
+  Vec4f base = meter(preview);
+  float bright = base[3];
+  // A low median with a bright upper tail is typical of night lights or
+  // silhouettes. A high lower decile indicates a genuinely high-key scene.
+  const float grey = 255 * color::srgb(.18f);
+  float key = base[1] / max(bright, 1.f);
+  // Also allow some lift when even the upper decile is dim. Reserve
+  // headroom for clipped textures even if the display curve has flattened.
+  float lowKey = smooth(1 - base[2] / (2 * grey));
+  float headroom = smooth((255 - bright) / (255 - grey) * 2);
+  float liftConfidence = max(smooth(key * 2), lowKey) *
+                         smooth(bright / grey) * headroom;
+  float dimConfidence = 1 - smooth(base[0] / grey);
   bool learnedExposure = false;
+  float ev = 0;
 #ifdef STUDIO_CCMNET
   Mat target = exposureTarget(preview);
   learnedExposure = !target.empty();
-  float ev = 0;
   if (learnedExposure && bright >= 8) {
     // Fit the neural local correction to one global RAW exposure using
     // the actual HDR+ response. Ignore colour changes and limit leverage
@@ -616,29 +773,27 @@ static string autoAdjust(const Frame &f, const float *input, int options,
       ev = float(numerator / denominator);
     if (lift + dim > 0)
       ev *= float(std::abs(lift - dim) / (lift + dim));
-    if (ev > 0)
-      ev *= clamp((262 - bright) / 42.f, .3f, 1.f);
-  }
-#else
-  float ev = .75f * log2f(135.f / max(12.f, mid)) +
-             .65f * log2f(225.f / max(25.f, bright));
-  if (ev > 0)
-    ev *= clamp((260 - bright) / 42.f, .25f, 1.f);
-  if (bright < 8)
-    ev = 0;
-  // Probe the local display response. HDR tone mapping and the shoulder make
-  // equal EV steps produce very different changes in display brightness.
-  if (ev > .05f) {
-    ev = min(ev, 1.5f);
-    Vec2f trial = meter(simulate(ev));
-    if (trial[0] > 145 && trial[0] > mid)
-      ev *= clamp((145 - mid) / (trial[0] - mid), 0.f, 1.f);
-    else if (trial[0] < 115 && trial[1] < 230)
-      ev += min(.25f, min((115 - trial[0]) / 90, (230 - trial[1]) / 80));
-    if (trial[1] > 240 && trial[1] > bright)
-      ev *= clamp((max(240.f, bright + 2) - bright) / (trial[1] - bright), .3f, 1.f);
   }
 #endif
+  if (!learnedExposure && bright >= 8) {
+    // Use the centre of the central 80% alongside the median. Move only
+    // partway to middle grey so the scene keeps its original tonal key.
+    auto centre = [](Vec4f q) { return (q[0] + 2 * q[1] + q[2]) / 4; };
+    float mid = centre(base);
+    float target = .5f * (mid + grey);
+    float step = target > mid ? 1.f : -1.f;
+    float slope = (centre(meter(simulate(step))) - mid) / step;
+    if (slope > 0)
+      ev = (target - mid) / max(slope, grey / 8);
+  }
+  ev = clamp(ev, -1.5f, 1.5f);
+  ev *= ev > 0 ? liftConfidence : dimConfidence;
+  if (ev > .025f) {
+    // Spend at most half of the highlight headroom remaining at P98.
+    float rise = meter(simulate(ev))[3] - bright;
+    if (rise > 0)
+      ev *= min(1.f, .5f * (255 - bright) / rise);
+  }
   ev = roundf(clamp(ev, -1.5f, 1.5f) * 20) / 20;
   return string(R"({"ccmnet":)") + (neural ? "true" : "false") +
          R"(,"zeroec":)" + (learnedExposure ? "true" : "false") +

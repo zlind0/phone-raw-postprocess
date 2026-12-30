@@ -109,24 +109,33 @@ static double patchError(Vec3f linear, int i) {
 static const Quad targetQuad = {Point2f(0, 0), {600, 0}, {600, 400}, {0, 400}};
 
 static Patches sample(const Frame &f, const Quad &q) {
-  Mat patches;
-  warpPerspective(f.pixels, patches,
-                  getPerspectiveTransform(q.data(), targetQuad.data()),
-                  Size(600, 400));
+  Mat patches, clipped;
+  auto transform = getPerspectiveTransform(q.data(), targetQuad.data());
+  warpPerspective(f.pixels, patches, transform, Size(600, 400));
+  if (!f.clipped.empty())
+    warpPerspective(f.clipped, clipped, transform, patches.size());
   Patches out;
   for (int i = 0; i < 24; i++) {
     // Central fifth of each square avoids borders, print texture and seams.
-    Mat area = patches(Rect((i % 6) * 100 + 40, (i / 6) * 100 + 40, 20, 20));
+    Rect center((i % 6) * 100 + 40, (i / 6) * 100 + 40, 20, 20);
+    Mat area = patches(center);
+    Mat mask = clipped.empty() ? Mat() : clipped(center);
     vector<float> values[3];
     values[0].reserve(area.total());
     values[1].reserve(area.total());
     values[2].reserve(area.total());
     for (int y = 0; y < area.rows; y++) {
       auto row = area.ptr<Vec3f>(y);
-      for (int x = 0; x < area.cols; x++)
+      for (int x = 0; x < area.cols; x++) {
+        if (!mask.empty() && mask.at<uchar>(y, x))
+          continue;
         for (int k = 0; k < 3; k++)
           values[k].push_back(row[x][k]);
+      }
     }
+    // Do not extrapolate a patch once clipping exceeds the trimmed tail.
+    if (values[0].size() < .85 * area.total())
+      throw runtime_error("第 " + to_string(i + 1) + " 个色块存在通道过曝，请降低曝光或避开反光");
     Vec3f avg(0, 0, 0), sd(0, 0, 0);
     for (int k = 0; k < 3; k++) {
       auto &v = values[k];
@@ -141,8 +150,7 @@ static Patches sample(const Frame &f, const Quad &q) {
       avg[k] = float(sum / n);
       sd[k] = float(sqrt(max(0.0, sq / n - double(avg[k]) * avg[k])));
     }
-    if (max({avg[0], avg[1], avg[2]}) > .985 ||
-        (avg[0] + avg[1] + avg[2]) / 3 < .002 ||
+    if ((avg[0] + avg[1] + avg[2]) / 3 < .002 ||
         norm(sd) > .25 * norm(avg) + .004)
       throw runtime_error("色块过曝或取样不均，请检查四角与反光");
     out[i] = avg;
@@ -357,6 +365,6 @@ string fit(const Frame &f, const float *a) {
     o << (i ? "," : "") << M.val[i];
   o << R"(],"neutral":[)";
   for (int i = 0; i < 3; i++)
-    o << (i ? "," : "") << gain[i] / exp2f(1.25f);
+    o << (i ? "," : "") << gain[i] / color::legacyExposure();
   return o.str() + "]}";
 }

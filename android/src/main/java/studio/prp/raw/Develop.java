@@ -153,9 +153,11 @@ final class Develop {
                 edit.enabled=null; edit.useNeutral=false;
                 changed(); choose(group);
             });
+            boolean chartExposure=edit.profile!=null && edit.useNeutral;
+            if(chartExposure) tools.addView(a.label("使用色卡曝光时，基准曝光和白平衡归一化暂停生效",13,MUTED));
             for(int i=0;i<raw.length;i++) {
                 int bit=1<<i;
-                toggle(raw[i],((int)v[31]&bit)!=0,true,on->{
+                toggle(raw[i],((int)v[31]&bit)!=0,!(chartExposure && (i==0 || i==2)),on->{
                     int mask=(int)v[31];
                     v[31]=on?mask|bit:mask&~bit;
                     changed();
