@@ -177,12 +177,14 @@ function Editor({
   save: persist,
   fresh,
   back,
+  calibrate,
 }: {
   fresh: boolean;
   previous?: Edit;
   edit: Edit;
   save: (v: Edit) => void;
   back: () => void;
+  calibrate: () => void;
 } & Props) {
   const [compare, show] = useState(false),
     [zoom, enlarge] = useState<number | "native">(1),
@@ -379,7 +381,7 @@ function Editor({
             <small>
               {profile
                 ? p.mm + "　" + profile.path.split("/").pop()
-                : "未匹配 · 请在镜头校准管理中导入色卡"}
+                : "未匹配 · 可在镜头校准管理中导入色卡"}
             </small>
             {profile && profile.version !== 5 && (
               <small className="warn">旧版校准已停用，请重新导入原色卡。</small>
@@ -406,12 +408,15 @@ function Editor({
             )}
             {profileKey && profileKey !== p.key && (
               <small>
-                同镜头匹配 · 色卡 {dimensions(profileKey).join(" × ")}
+                同镜头匹配 · 色卡 {profile?.mm} · {dimensions(profileKey).join(" × ")}
               </small>
             )}
             {profile?.version === 5 && profile.after >= profile.before && (
               <small className="warn">留出平均色差增大，建议关闭</small>
             )}
+            <button className="text" disabled={busy} onClick={calibrate}>
+              {reference ? "重新校准这张色卡" : "用当前 RAW 原片校准色卡"}
+            </button>
           </div>
           <details className="profile raw-options">
             <summary>RAW 显影 <small>{raw === allRaw ? "全部开启" : raw === 0 ? "旧版" : "自定义"}</small></summary>
@@ -510,6 +515,7 @@ function Chart({
   profile,
   msg,
   save,
+  profileKey,
 }: { save: (c: Profile) => Promise<void> } & Props) {
   const [preview, display] = useState<Profile | undefined>(
     profile?.version === 5 ? profile : undefined,
@@ -639,7 +645,7 @@ function Chart({
           onClick={() => calibrate(true)}
         >
           <Check />
-          保存校准并继续
+          {profileKey ? "替换同镜头校准并继续" : "保存校准并继续"}
         </button>
       </aside>
     </main>
@@ -744,9 +750,8 @@ function App() {
           ...prev.filter((p) => !paths.includes(p.path)),
         ]);
       if (mode === "cards") {
-        select(0);
         galleryY.current = window.scrollY;
-        batch(items);
+        startCalibration(items);
       }
       if (mode === "photo") {
         if (filter && items[0].mm !== filter) filterBy("");
@@ -781,6 +786,10 @@ function App() {
   }, [inGallery]);
 
   const galleryY = useRef(0);
+  function startCalibration(items: Photo[]) {
+    select(0);
+    batch(items);
+  }
   function enter(photo: Photo) {
     galleryY.current = window.scrollY;
     open(photo);
@@ -824,7 +833,7 @@ function App() {
           <header>
             <button onClick={close}>
               <ChevronLeft />
-              图库
+              {active ? "返回编辑" : "图库"}
             </button>
             <strong>镜头校准</strong>
             <div className="grow" />
@@ -842,6 +851,7 @@ function App() {
           <Chart
             key={card.path}
             p={card}
+            profileKey={matchKey(profiles, card.key)}
             msg={msg}
             profile={
               profiles[card.key]?.path === card.path
@@ -877,6 +887,7 @@ function App() {
           }
           save={(v) => setEdits((prev) => ({ ...prev, [editKey]: v }))}
           back={() => open(undefined)}
+          calibrate={() => startCalibration([active])}
         />
       ) : (
         <>

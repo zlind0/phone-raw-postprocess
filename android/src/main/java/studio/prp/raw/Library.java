@@ -31,6 +31,7 @@ final class Library {
         context=c.getApplicationContext();
         resolver=context.getContentResolver();
         prefs=context.getSharedPreferences("studio",0);
+        Calibration.migrate(prefs);
         hasProfiles=!Calibration.cameras(prefs).isEmpty();
         thumbs=new File(context.getCacheDir(),"thumbs");
         thumbs.mkdirs();
@@ -232,13 +233,13 @@ final class Library {
         }
         String saved=prefs.getString("edit"+p.key,null);
         float[] values=saved==null?Engine.defaults():Engine.values(new JSONArray(saved));
-        Calibration.Edit edit=new Calibration.Edit(prefs,p.key,camera,values);
+        Calibration.Edit edit=new Calibration.Edit(prefs,p.key,Calibration.identity(camera),values);
         if(source!=null && autoEnabled(p)) applyAuto(p,source,values);
         return edit;
     }
     File thumb(Photo p) {
         String camera=prefs.getString("camera:"+p.key,"");
-        String version=prefs.getString("edit"+p.key,"")+"|"+prefs.getString("chart:"+camera,"")
+        String version=prefs.getString("edit"+p.key,"")+"|"+prefs.getString(Calibration.PREFIX+Calibration.identity(camera),"")
                 +"|"+(prefs.contains("matrix:"+p.key)?prefs.getBoolean("matrix:"+p.key,false):"auto")
                 +"|"+prefs.getBoolean("neutral:"+p.key,false);
         if(autoEnabled(p)) version+=prefs.getString("meter:"+p.key,"");

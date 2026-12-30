@@ -5,9 +5,30 @@ import org.json.JSONObject;
 import java.util.*;
 
 // The camera key comes from core metadata, never from the filename or the
-// orientation. Keep the original chart: keys so installed profiles still work.
+// orientation. Cached camera strings retain the source focal length.
 final class Calibration {
-    static final String PREFIX="chart:";
+    static final String PREFIX="lensChart:";
+    // Existing camera strings are "model / lens / focal mm".
+    static String identity(String camera) {
+        if(camera==null) return null;
+        int first=camera.indexOf(" / "),last=camera.lastIndexOf(" / ");
+        if(first<=0 || last<=first+3) return camera;
+        return camera.substring(0,last);
+    }
+    static void migrate(SharedPreferences prefs) {
+        if(prefs.getBoolean("lensChartMigrated",false)) return;
+        SharedPreferences.Editor editor=prefs.edit();
+        Map<String,?> all=prefs.getAll();
+        Set<String> seen=new HashSet<>();
+        for(String key:new TreeSet<>(all.keySet())) {
+            if(!key.startsWith("chart:")) continue;
+            String target=PREFIX+identity(key.substring("chart:".length()));
+            if(seen.add(target) && !all.containsKey(target))
+                editor.putString(target,prefs.getString(key,null));
+        }
+        // Preserve legacy entries for older installations.
+        editor.putBoolean("lensChartMigrated",true).apply();
+    }
     final String camera;
     final float[] matrix,neutral;
     final double before,after;

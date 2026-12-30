@@ -42,6 +42,20 @@ fn cr3_sample() {
     }
 }
 
+#[test]
+#[ignore = "set CR3_CHART to an absolute CR3 ColorChecker chart file path"]
+fn cr3_chart() {
+    let file = PathBuf::from(std::env::var_os("CR3_CHART").unwrap());
+    assert!(file.is_file());
+    assert!(file.extension().unwrap().eq_ignore_ascii_case("cr3"));
+    let path = file.to_str().unwrap();
+    // profile() reuses the same pipeline: chart detection (op 4) and CCM fitting
+    // (op 5) with its own assertions, then the fitted args drive preview op 2.
+    let args = profile(path);
+    let jpeg = process(2, path, &args).unwrap();
+    assert!(jpeg.starts_with(&[0xff, 0xd8]) && jpeg.ends_with(&[0xff, 0xd9]));
+}
+
 const CARDS: [(&str, &str); 4] = [
     ("色卡/IMG20261219172309.dng", "23 mm"),
     ("色卡/IMG20261219172319.dng", "14 mm"),

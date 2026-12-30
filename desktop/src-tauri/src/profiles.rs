@@ -24,6 +24,29 @@ fn refit(key: &str, previous: &Value) -> Option<Profiles> {
     serde_json::from_slice(&super::process(5, path, &quad).ok()?).ok()
 }
 
+// Mirror lensKey in profiles.ts. Unknown lenses keep the actual focal length.
+fn lens_key(key: &str) -> &str {
+    let Some(source) = key.rsplitn(3, '|').nth(2) else {
+        return key;
+    };
+    let Some((camera, focal)) = source.rsplit_once('|') else {
+        return key;
+    };
+    let Some((model, lens)) = camera.split_once('|') else {
+        return key;
+    };
+    if model.is_empty() {
+        return key;
+    }
+    if !lens.is_empty() {
+        return camera;
+    }
+    if focal.parse::<f64>().unwrap_or_default() > 0.0 {
+        return source;
+    }
+    key
+}
+
 fn update(
     path: &Path,
     legacy: Profiles,
@@ -54,6 +77,7 @@ fn update(
     }
     if let Some(key) = key {
         if let Some(profile) = profile {
+            entries.retain(|id, _| lens_key(id) != lens_key(&key));
             entries.insert(key, profile);
         } else {
             entries.remove(&key);

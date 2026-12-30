@@ -63,7 +63,7 @@ final class CalibrationManager {
     }
     private void refresh() {
         list.removeAllViews();
-        list.addView(a.label("导入 24 色 RAW 色卡后，按相机、镜头和焦距匹配。校准后色差降低时默认自动应用。",14,MUTED));
+        list.addView(a.label("导入 24 色 RAW 色卡后，同一机型和镜头共用一份校准。校准后色差降低时默认自动应用。",14,MUTED));
         List<String> cameras=Calibration.cameras(a.prefs);
         if(cameras.isEmpty()) list.addView(a.label("尚未导入校准文件",16,WHITE));
         for(String camera:cameras) {
@@ -103,7 +103,7 @@ final class CalibrationManager {
         ProgressDialog progress=a.progress("正在识别色卡…");
         worker.execute(()->{
             try(Engine.Source raw=new Engine.Source(a,uri,UUID.randomUUID().toString())) {
-                String camera=raw.camera();
+                String camera=Calibration.identity(raw.camera());
                 JSONObject json=raw.chart();
                 try(Cursor c=a.lib.resolver.query(uri,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)) {
                     if(c!=null && c.moveToFirst()) json.put("name",c.getString(0));

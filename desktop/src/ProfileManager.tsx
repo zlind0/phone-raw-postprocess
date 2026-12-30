@@ -60,8 +60,9 @@ export function ProfileManager({
           </button>
         </div>
         <p>
+          支持多选 DNG 和 CR3 色卡照片。
           {count
-            ? "优先匹配相同分辨率，其次匹配同一镜头的其他分辨率。"
+            ? "同一机型和镜头共用一份校准，重新保存会替换旧档。"
             : "导入色卡后，可在这里查看和删除校准档。"}
         </p>
         {Object.entries(profiles)
@@ -70,8 +71,9 @@ export function ProfileManager({
             <div className="row profile" key={id}>
               <div>
                 <strong>
-                  {p.mm}　{lensKey(id).split("|")[0]}
+                  {id.split("|")[1] || "未知镜头"}
                 </strong>
+                <small>{id.split("|")[0]}　·　色卡拍摄于 {p.mm}</small>
                 <small title={p.path}>
                   {p.path.split(/[\\/]/).pop()}　·　{dimensions(id).join(" × ")}
                 </small>
@@ -111,7 +113,7 @@ export function ProfileManager({
           if (pending) e.preventDefault();
         }}
       >
-        <h1 id="delete-title">删除 {profiles[key]?.mm} 校准档？</h1>
+        <h1 id="delete-title">删除 {key.split("|")[1] || profiles[key]?.mm} 校准档？</h1>
         <p>
           {profiles[key]?.path.split(/[\\/]/).pop()}{" "}
           对应的校准数据将从本机移除。原始 RAW 和已导出的照片会保留。
