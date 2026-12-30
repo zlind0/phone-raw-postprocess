@@ -119,6 +119,12 @@ int main(int argc, char **argv) {
             preview(75, 16, 50) == on || preview(75, 4, 0) == on ||
             preview(0, 16, 100) != off)
           throw runtime_error("HDR+ slider check failed");
+        auto strong = preview(100, 16, 100);
+        if (strong.size() < 4 || static_cast<unsigned char>(strong[0]) != 0xff ||
+            static_cast<unsigned char>(strong[1]) != 0xd8)
+          throw runtime_error("HDR+ strength 100 JPEG check failed");
+        if (preview(75, 4, 50) != on || preview(0, 4, 50) != off)
+          throw runtime_error("HDR+ parameter switch regression");
         base[23] = 75;
         auto legacy = base;
         legacy.resize(32);

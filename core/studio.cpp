@@ -386,7 +386,7 @@ static Mat render(const Frame &f, const float *a, size_t count, int options,
     // Fade out excess profile lift as we approach the shoulder. Keep
     // contrast between diffuse highlights and specular reflections.
     float lift = max(0.f, mapped - y);
-    float u = std::clamp((y - .18f) / .32f, 0.f, 1.f);
+    float u = std::clamp((y - .025f) / .22f, 0.f, 1.f);
     float result = mapped - hdr * u * u * (3 - 2 * u) * lift;
     curve[i] = i ? max(curve[i - 1], result) : result;
   }
@@ -425,7 +425,23 @@ static Mat render(const Frame &f, const float *a, size_t count, int options,
         float c[3];
         for (int k = 0; k < 3; k++)
           c[k] = v[k] * gain + curve[0];
-        adjustColor(c, saturation, vibrance);
+        if (hdr > 0) {
+          // Separate cool and warm tones without moving neutral greys
+          // or changing luminance. Bound the shift in saturated colours.
+          float shift = hdr * .32f *
+                        std::clamp(c[2] - c[1], -.56f * t, .56f * t);
+          c[0] -= shift;
+          c[1] += shift * (.2126f / .7152f);
+        }
+        // Avoid amplifying small white-balance offsets in bright neutrals.
+        // Leave explicit saturation and vibrance controls independent.
+        float boost = hdr * .58f * (1.f - abs(vibrance));
+        if (hdr > 0 && t > .28f) {
+          float span = max({c[0], c[1], c[2]}) - min({c[0], c[1], c[2]});
+          float neutral = clamp(1.f - span / (.35f * t), 0.f, 1.f);
+          boost *= 1.f - neutral * clamp((t - .28f) * 3.f, 0.f, 1.f);
+        }
+        adjustColor(c, saturation, vibrance + boost);
         fitGamut(c, t);
         for (int k = 0; k < 3; k++)
           dst[x][k] = lut[saturate_cast<ushort>(c[k] * 65535)];
@@ -522,7 +538,7 @@ static string autoAdjust(const Frame &f, const float *input, int options,
   a[1] = wb[0];
   a[2] = wb[1];
   // Meter the full scene before crop and denoise. Use the real display
-  // pipeline so the camera curve, neutral gains and HDR fusion are included.
+  // pipeline so the camera curve, neutral gains and HDR tone mapping are included.
   fill(a + 7, a + 12, 0.f);
   a[12] = a[13] = 1;
   auto simulate = [&](float ev) {
@@ -597,7 +613,7 @@ static string autoAdjust(const Frame &f, const float *input, int options,
     ev *= clamp((260 - bright) / 42.f, .25f, 1.f);
   if (bright < 8)
     ev = 0;
-  // Probe the local display response. HDR fusion and the shoulder make
+  // Probe the local display response. HDR tone mapping and the shoulder make
   // equal EV steps produce very different changes in display brightness.
   if (ev > .05f) {
     ev = min(ev, 1.5f);
