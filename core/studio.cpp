@@ -1,5 +1,6 @@
 #include "studio.h"
 #include "internal.h"
+#include "cr3.h"
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -204,7 +205,18 @@ static void recoverHighlights(Mat &linear, Vec3f white, bool half) {
 static Frame decode(const char *path, int maxSide, int options, bool chart) {
   Frame f;
   HighlightRaw raw;
-  raw.set_exifparser_handler(dng::Profile::read, &f.profile);
+  struct Metadata {
+    dng::Profile &dngProfile;
+    cr3::Profile canon;
+  } meta{f.profile, {}};
+  raw.set_exifparser_handler([](void *ctx, int tag, int type, int len, unsigned order,
+                                void *input, INT64 base) {
+    auto &m = *static_cast<Metadata *>(ctx);
+    if (tag == cr3::Profile::ctmdLensTag && type == 7)
+      m.canon.read(static_cast<LibRaw_abstract_datastream *>(input), base, len);
+    else
+      dng::Profile::read(&m.dngProfile, tag, type, len, order, input, base);
+  }, &meta);
   check(openRaw(raw, path));
   auto &d = raw.imgdata;
   auto &p = d.params;
@@ -218,11 +230,15 @@ static Frame decode(const char *path, int maxSide, int options, bool chart) {
   p.user_qual = ahd ? 3 : 0;
   int flip = d.sizes.flip;
   bool warp = (options & dng::Lens) && !f.profile.warps.empty();
-  if (warp) p.user_flip = 0;
+  bool canon = (options & dng::Lens) && !warp &&
+               meta.canon.matches(d.sizes.width, d.sizes.height);
+  int sensorWidth = d.sizes.width, sensorHeight = d.sizes.height;
+  if (warp || canon) p.user_flip = 0;
   p.highlight = 1;
   check(raw.unpack());
   // Half-size processing clears filters during interpolation.
   const bool bayer = d.idata.filters > 1000 && d.idata.colors == 3;
+  if (canon && bayer) cr3::alignChannels(raw);
   if (chart) raw.chartMask = &f.clipped;
   check(raw.dcraw_process());
   const float ev = d.color.dng_levels.baseline_exposure;
@@ -263,7 +279,12 @@ static Frame decode(const char *path, int maxSide, int options, bool chart) {
   } else if (!chart && bayer && f.wbWhite > 0) {
     recoverHighlights(linear, f.white * 65535.f, half);
   }
-  if (warp) {
+  cr3::Profile::Table lut;
+  if (canon) {
+    lut = meta.canon.table(sensorWidth, sensorHeight);
+    cr3::correct(linear, lut);
+    orient(linear);
+  } else if (warp) {
     f.profile.correct(linear);
     orient(linear);
   }
@@ -274,6 +295,7 @@ static Frame decode(const char *path, int maxSide, int options, bool chart) {
       resize(f.clipped, f.clipped, linear.size(), 0, 0, INTER_AREA);
   }
   linear.convertTo(f.pixels, CV_32F, 1. / 65535);
+  if (canon) cr3::shade(f.pixels, lut);
   return f;
 }
 static vector<uchar> jpeg(const Mat &m, int quality,

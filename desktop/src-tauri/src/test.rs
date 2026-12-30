@@ -32,7 +32,7 @@ fn cr3_sample() {
     let fields: Vec<_> = meta.split('\t').collect();
     assert!(fields[4].parse::<u32>().unwrap() > 0 && fields[5].parse::<u32>().unwrap() > 0);
     let mut args = default_args();
-    args[31] = 12.; // White balance normalization and AHD
+    args[31] = 28.; // White balance normalization, AHD and lens correction
     let auto: Value = serde_json::from_slice(&process(8, path, &args).unwrap()).unwrap();
     let values: [f32; 3] = serde_json::from_value(auto["values"].clone()).unwrap();
     args[..3].copy_from_slice(&values);

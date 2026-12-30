@@ -75,7 +75,7 @@ const rawControls = [
   ["相机色调曲线", "使用 DNG 内嵌曲线调整亮度，无曲线时保留原有色调", true],
   ["白平衡增益归一化", "根据白平衡增益计算基础曝光，关闭后固定为 +1.25 EV"],
   ["高质量去马赛克", "使用 AHD，首次预览较慢。关闭后使用双线性插值"],
-  ["DNG 镜头畸变校正", "应用单平面 WarpRectilinear 指令，无有效形变时保持原图", true],
+  ["镜头光学校正", "DNG 使用内嵌畸变指令。支持的佳能 CR3 同时校正畸变、暗角和横向色差"],
 ] as const;
 const clean = [...defaults.slice(0, 14), ...identity];
 type Message = (s: string) => void;

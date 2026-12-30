@@ -32,7 +32,7 @@ final class Develop {
         "左边","上边","右边","下边","","","","","","","","","","HDR 强度","清晰度","去朦胧","饱和度","自然饱和度",
         "","","","","动态压缩","局部对比"};
     private static final int[][] controls={{0,3,4,5,6},{1,2,26,27},{23,32,33},{24,25,7},{9,10,11,12,13},{},{}};
-    private static final String[] raw={"基准曝光","相机曲线","白平衡归一化","AHD 去马赛克","畸变校正"};
+    private static final String[] raw={"基准曝光","相机曲线","白平衡归一化","AHD 去马赛克","镜头光学校正"};
 
     Develop(MainActivity a,Photo p) {
         this.a=a; photo=p;
