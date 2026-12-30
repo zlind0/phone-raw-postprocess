@@ -1,12 +1,16 @@
 import { useRef, useState } from "react";
-import { Aperture, ChevronRight, Trash2, X } from "lucide-react";
+import { Aperture, SwatchBook, Trash2, X } from "lucide-react";
 import { Profiles, lensKey, dimensions } from "./profiles";
 
 export function ProfileManager({
   profiles,
   remove,
+  importCards,
+  loading,
 }: {
   profiles: Profiles;
+  importCards: () => void;
+  loading: boolean;
   remove: (key: string) => Promise<void>;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -28,24 +32,37 @@ export function ProfileManager({
   }
   return (
     <>
-      <button className="manage" onClick={() => dialog.current?.showModal()}>
+      <button onClick={() => dialog.current?.showModal()}>
         <Aperture />
-        {count} 个镜头已校准
-        <ChevronRight />
+        镜头校准管理
       </button>
       <dialog ref={dialog} aria-labelledby="manager-title">
         <div className="row">
-          <h1 id="manager-title">镜头校准档</h1>
+          <h1 id="manager-title">镜头校准管理</h1>
           <form method="dialog">
             <button aria-label="关闭">
               <X />
             </button>
           </form>
         </div>
+        <div className="row calibration-summary">
+          <strong>{count} 个镜头已校准</strong>
+          <button
+            className="primary"
+            disabled={loading}
+            onClick={() => {
+              dialog.current?.close();
+              importCards();
+            }}
+          >
+            <SwatchBook />
+            导入色卡
+          </button>
+        </div>
         <p>
           {count
             ? "优先匹配相同分辨率，其次匹配同一镜头的其他分辨率。"
-            : "还没有校准档。请从图库导入色卡。"}
+            : "导入色卡后，可在这里查看和删除校准档。"}
         </p>
         {Object.entries(profiles)
           .sort(([, a], [, b]) => parseFloat(a.mm) - parseFloat(b.mm))

@@ -24,7 +24,7 @@ import {
   Focus,
   Maximize2,
   X,
-  ArrowUpRight,
+  Grid3X3,
   Scan,
 } from "lucide-react";
 import {
@@ -379,7 +379,7 @@ function Editor({
             <small>
               {profile
                 ? p.mm + "　" + profile.path.split("/").pop()
-                : "未匹配 · 请在图库导入色卡"}
+                : "未匹配 · 请在镜头校准管理中导入色卡"}
             </small>
             {profile && profile.version !== 5 && (
               <small className="warn">旧版校准已停用，请重新导入原色卡。</small>
@@ -646,7 +646,19 @@ function Chart({
   );
 }
 
+const defaultTileSize = 155;
+const tileGap = 2;
+
 function App() {
+  const [tileSize, setTileSize] = useSaved("galleryTileSize", defaultTileSize);
+  const gallery = useRef<HTMLDivElement>(null);
+  const [galleryWidth, setGalleryWidth] = useState(
+    () => document.documentElement.clientWidth,
+  );
+  const columns = Math.max(
+    1,
+    Math.round((galleryWidth + tileGap) / (tileSize + tileGap)),
+  );
   const [photos, list] = useState<Photo[]>([]),
     [cards, batch] = useState<Photo[]>([]);
   const [index, select] = useState(0),
@@ -756,6 +768,18 @@ function App() {
   const editKey = (active?.path ?? "") + (isReference ? "#reference-v5" : "");
   const card = cards[index],
     filtered = photos.filter((p) => !filter || p.mm === filter);
+  const inGallery = !active && !card;
+  React.useLayoutEffect(() => {
+    const grid = gallery.current;
+    if (!inGallery || !grid) return;
+    setGalleryWidth(grid.clientWidth);
+    const observer = new ResizeObserver(([entry]) => {
+      setGalleryWidth(entry.contentRect.width);
+    });
+    observer.observe(grid);
+    return () => observer.disconnect();
+  }, [inGallery]);
+
   const galleryY = useRef(0);
   function enter(photo: Photo) {
     galleryY.current = window.scrollY;
@@ -856,7 +880,7 @@ function App() {
         />
       ) : (
         <>
-          <header>
+          <header className="library-bar">
             <div className="logo">
               <i />
               <i />
@@ -865,10 +889,30 @@ function App() {
             <strong className="brand">光谱</strong>
             <span className="wordmark">RAW STUDIO</span>
             <div className="grow" />
-            <button disabled={loading} onClick={() => pick("cards")}>
-              <SwatchBook />
-              导入色卡
-            </button>
+            <label
+              className="grid-size"
+              title={`约 ${tileSize} px · 每行 ${columns} 张 · 双击恢复默认`}
+            >
+              <Grid3X3 />
+              <input
+                aria-label="缩略图大小"
+                aria-valuetext={`约 ${tileSize} 像素，每行 ${columns} 张`}
+                type="range"
+                min={65}
+                max={385}
+                step={5}
+                value={tileSize}
+                onChange={(e) => setTileSize(e.currentTarget.valueAsNumber)}
+                onDoubleClick={() => setTileSize(defaultTileSize)}
+              />
+              <Grid2X2 />
+            </label>
+            <ProfileManager
+              profiles={profiles}
+              remove={(key) => syncProfiles(key)}
+              loading={loading}
+              importCards={() => pick("cards")}
+            />
             <button disabled={loading} onClick={() => pick("folder")}>
               <FolderOpen />
               打开文件夹
@@ -883,16 +927,8 @@ function App() {
             </button>
           </header>
           <main className="library">
-            <div className="row">
-              <h1>
-                照片图库 <small>{photos.length}</small>
-              </h1>
-              <ProfileManager
-                profiles={profiles}
-                remove={(key) => syncProfiles(key)}
-              />
-            </div>
             <div className="filters">
+              <h1>照片图库</h1>
               {[
                 "",
                 ...Array.from(new Set(photos.map((p) => p.mm))).sort(
@@ -909,31 +945,34 @@ function App() {
               ))}
               <div className="grow" />
               <span className="dim">
-                {loading ? <LoaderCircle className="spin" /> : <Grid2X2 />}
+                {loading && <LoaderCircle className="spin" />}
                 {loading && progress.total
                   ? `正在读取 ${progress.done} / ${progress.total}`
                   : `${filtered.length} 张 RAW`}
               </span>
             </div>
-            <div className="gallery">
+            <div
+              className="gallery"
+              ref={gallery}
+              style={{
+                gap: tileGap,
+                gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`,
+              }}
+            >
               {filtered.map((p) => (
-                <button className="tile" key={p.path} onClick={() => enter(p)}>
-                  <div className="photo">
-                    <Thumb p={p} onError={msg} profile={profiles[p.key]} />
-                    <em>{p.format}</em>
-                    {matchKey(profiles, p.key) && (
-                      <span title="已匹配校准档">
-                        <SwatchBook />
-                      </span>
-                    )}
-                  </div>
-                  <div className="row">
-                    <strong>{p.name}</strong>
-                    <ArrowUpRight />
-                  </div>
-                  <div className="dim">
-                    {p.mm}　·　ƒ/{p.ap}　·　{p.w} × {p.h}
-                  </div>
+                <button
+                  className="tile"
+                  key={p.path}
+                  aria-label={p.name}
+                  title={`${p.name} · ${p.mm} · ƒ/${p.ap} · ${p.w} × ${p.h}`}
+                  onClick={() => enter(p)}
+                >
+                  <Thumb p={p} onError={msg} profile={profiles[p.key]} />
+                  {matchKey(profiles, p.key) && (
+                    <span title="已匹配校准档">
+                      <SwatchBook />
+                    </span>
+                  )}
                 </button>
               ))}
             </div>
