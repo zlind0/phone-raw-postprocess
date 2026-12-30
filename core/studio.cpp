@@ -125,11 +125,7 @@ static float smooth(float t) {
 }
 
 static void recoverHighlights(Mat &linear, Vec3f white, bool half) {
-  // The channel with the least headroom depends on the illuminant.
-  int first = white[0] < white[1] ? 0 : 1;
-  if (white[2] < white[first])
-    first = 2;
-  const int left = (first + 1) % 3, right = (first + 2) % 3;
+  const Vec3f invWhite(1 / white[0], 1 / white[1], 1 / white[2]);
   // A small immutable guide keeps the search radius consistent across
   // resolutions and avoids reading pixels being reconstructed in parallel.
   Mat guide;
@@ -144,23 +140,45 @@ static void recoverHighlights(Mat &linear, Vec3f white, bool half) {
       auto row = linear.ptr<Vec3w>(y);
       for (int x = 0; x < linear.cols; ++x) {
         auto &v = row[x];
-        if (v[first] < .975f * white[first])
+        if (v[0] < .975f * white[0] && v[1] < .975f * white[1] &&
+            v[2] < .975f * white[2])
           continue;
-        float mean = .5f * (v[left] + v[right]);
-        if (mean <= v[first])
+        // A warm light can saturate red before green despite its higher limit.
+        Vec3f level = Vec3f(v).mul(invWhite);
+        int first = 0, left = 1, right = 2;
+        if (level[first] < level[left]) swap(first, left);
+        if (level[left] < level[right]) swap(left, right);
+        if (level[first] < level[left]) swap(first, left);
+        const Vec3f original(v);
+        float clipped = smooth((level[first] - .975f) / .02f);
+        float multi = clipped * smooth((level[left] - .94f) / .055f);
+        if (multi > 0) {
+          // Keep the last measured channel. Its rise towards saturation
+          // controls how quickly the clipped pair converges to white.
+          float peak = max(original[first], original[left]);
+          float rise = smooth((level[right] - .18f) / .62f);
+          float whiteOut = smooth((level[right] - .80f) / .14f);
+          float target = max(peak, original[right]);
+          for (int c : {first, left})
+            v[c] = saturate_cast<ushort>(original[c] + multi * rise * (target - original[c]));
+          v[right] = saturate_cast<ushort>(original[right] + multi * whiteOut *
+                                          (target - original[right]));
+          if (multi == 1)
+            continue;
+        }
+        float mean = .5f * (original[left] + original[right]);
+        if (mean <= original[first])
           continue;
-        float weight = smooth((v[first] / white[first] - .975f) / .02f) *
-                       smooth((min(v[left], v[right]) / white[first] - .60f) * 5.f);
+        float weight = (1 - multi) * clipped *
+                       smooth((min(original[left], original[right]) / white[first] - .60f) * 5.f);
         if (weight == 0)
           continue;
-        float second = max(v[left] / white[left], v[right] / white[right]);
-        float multi = smooth((second - .85f) / .145f);
         float neutral = smooth((mean / white[first] - 1.f) * 2.f);
         float recovered = mean;
-        if (multi < 1) {
+        {
           // Estimate the missing channel from nearby unclipped samples
           // with similar chromaticity. Avoid borrowing across colour edges.
-          float fraction = v[left] / (2 * mean);
+          float fraction = original[left] / (2 * mean);
           float total = 0, sum = 0;
           float gx = float(x) * guide.cols / linear.cols;
           float gy = float(y) * guide.rows / linear.rows;
@@ -186,17 +204,12 @@ static void recoverHighlights(Mat &linear, Vec3f white, bool half) {
           float confidence =
               smooth(total * .5f) * (1 - multi) * (1 - .75f * neutral);
           float ratio = clamp(sum / max(total, .001f), .975f, 1.12f);
-          recovered += confidence * (max(float(v[first]), mean * ratio) - mean);
+          recovered += confidence * (max(original[first], mean * ratio) - mean);
           neutral *= 1 - confidence;
         }
-        // With two clipped channels preserve the last channel's texture.
-        float remaining = white[left] > white[right] ? v[left] : v[right];
-        float extra =
-            multi * .5f * max(0.f, remaining - min(white[left], white[right]));
-        v[first] = saturate_cast<ushort>(v[first] + weight * (recovered + extra - v[first]));
+        v[first] = saturate_cast<ushort>(v[first] + weight * (recovered - original[first]));
         for (int c : {left, right})
-          v[c] = saturate_cast<ushort>(v[c] + weight * max(multi, neutral) *
-                                                  (mean + extra - v[c]));
+          v[c] = saturate_cast<ushort>(v[c] + weight * neutral * (mean - original[c]));
       }
     }
   });
@@ -506,6 +519,26 @@ static void fitGamut(float *c, float y) {
     c[k] = y + (c[k] - y) * scale;
 }
 
+// Blend towards independent channel shoulders for bright colours.
+// Undo the luminance shoulder first so a hot red channel can roll
+// off while green still rises. Keep the midtone mapping.
+static void mapHighlights(float *c, float t) {
+  float peak = max({c[0], c[1], c[2]});
+  float blend = max(smooth((t - color::shoulderStart) / .18f),
+                    smooth((peak - .85f) / .45f) * smooth((t - .35f) / .4f));
+  Vec3f channels(c);
+  fitGamut(c, t);
+  if (blend > 0) {
+    float scale = color::inverseShoulder(t) / t;
+    float inset = .18f * smooth((t - .52f) / .4f);
+    for (int k = 0; k < 3; ++k) {
+      float channel = channels[k] + inset * (t - channels[k]);
+      float mapped = color::shoulder(max(0.f, channel * scale));
+      c[k] += blend * (mapped - c[k]);
+    }
+  }
+}
+
 static Mat render(const Frame &f, const float *a, size_t count, int options,
                   float compression, float contrast, int samplesPerUnit = 8192) {
   color::Correction matrix(f.rgb, a, count);
@@ -613,7 +646,7 @@ static Mat render(const Frame &f, const float *a, size_t count, int options,
           boost *= 1.f - neutral * clamp((t - .28f) * 3.f, 0.f, 1.f);
         }
         adjustColor(c, saturation, vibrance + boost);
-        fitGamut(c, t);
+        mapHighlights(c, t);
         for (int k = 0; k < 3; k++)
           dst[x][k] = lut[saturate_cast<ushort>(c[k] * 65535)];
       }

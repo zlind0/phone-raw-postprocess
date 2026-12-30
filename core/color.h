@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <cmath>
 #include <opencv2/core.hpp>
 
@@ -12,8 +13,17 @@ inline float srgb(float x) {
   return x <= .0031308f ? 12.92f * x : 1.055f * powf(x, 1 / 2.4f) - .055f;
 }
 // Smooth highlight shoulder shared by the tone curve and calibration preview.
+constexpr float shoulderStart = .72f;
+constexpr float shoulderRange = .28f;
 inline float shoulder(float y) {
-  return y > .72f ? 1 - .28f / (1 + (y - .72f) / .28f) : y;
+  return y > shoulderStart
+             ? 1 - shoulderRange / (1 + (y - shoulderStart) / shoulderRange)
+             : y;
+}
+inline float inverseShoulder(float y) {
+  return y > shoulderStart
+             ? shoulderStart + shoulderRange * (shoulderRange / std::max(.001f, 1 - y) - 1)
+             : y;
 }
 struct Correction {
   cv::Matx33f linear;
