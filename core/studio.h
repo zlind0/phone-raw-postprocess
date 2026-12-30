@@ -19,6 +19,9 @@ extern "C" {
 // fitted correction matrix. Legacy 29-float V5 inputs with 26 base values are
 // accepted with zero saturation and vibrance.
 // Op 9 returns only the embedded preview (empty if unavailable).
+// Op 10 returns a JPEG up to 512 px for the Android grid. No arguments use
+// the embedded preview with RAW fallback, otherwise use op 2 settings.
+// Op 11 renders a 3200 px maximum zoom preview with op 2 settings.
 // Desktop adds a 32nd float to the 31-value layout for ops 2/3/6/7/8.
 // Optional floats 33/34 specify HDR+ compression [1,16] and local contrast
 // [0,100], defaulting to 4 and 50.

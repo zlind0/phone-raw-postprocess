@@ -11,6 +11,7 @@ import android.provider.*;
 import android.view.*;
 import android.widget.*;
 import java.io.*;
+import java.lang.ref.WeakReference;
 import java.util.*;
 import java.util.concurrent.*;
 import static android.content.pm.PackageManager.PERMISSION_GRANTED;
@@ -21,6 +22,8 @@ public class MainActivity extends Activity {
     static final int BG=0xff101114, PANEL=0xff1d2025, WHITE=0xfff5f5f5, MUTED=0xffa2a8b1, GOLD=0xffffc66c;
     static final int TREE=10, CHART=11, DELETE=12, WRITE=13;
     static final ExecutorService worker=Executors.newSingleThreadExecutor();
+    private static final ExecutorService cacheReads=Executors.newSingleThreadExecutor();
+    private static final ExecutorService previews=Executors.newFixedThreadPool(2);
     Library lib;
     SharedPreferences prefs;
     LinearLayout page,bar;
@@ -30,7 +33,10 @@ public class MainActivity extends Activity {
     List<Photo> photos=new ArrayList<>();
     final Set<Photo> selected=new LinkedHashSet<>();
     String folder="";
-    int filter,position;
+    int filter;
+    private Parcelable gridState;
+    private int firstVisible,lastVisible,photoIndex=-1;
+    private CancellationSignal placeholderRequest;
     long from=0,until=Long.MAX_VALUE;
     volatile int generation;
     boolean settings,busy;
@@ -51,6 +57,16 @@ public class MainActivity extends Activity {
         super.onCreate(state);
         lib=new Library(this);
         prefs=lib.prefs;
+        if(state!=null) {
+            gridState=state.getParcelable("grid");
+            firstVisible=state.getInt("first");
+            lastVisible=state.getInt("last");
+            photoIndex=state.getInt("photoIndex",-1);
+            folder=state.getString("folder","");
+            filter=state.getInt("filter");
+            from=state.getLong("from");
+            until=state.getLong("until",Long.MAX_VALUE);
+        }
         getWindow().setDecorFitsSystemWindows(false);
         getWindow().setStatusBarColor(Color.TRANSPARENT);
         getWindow().setNavigationBarColor(BG);
@@ -70,6 +86,18 @@ public class MainActivity extends Activity {
         requestPermissions(Build.VERSION.SDK_INT>=34 ?
             new String[]{permission,gps,android.Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED}:
             new String[]{permission,gps},1);
+    }
+    @Override protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        rememberGrid();
+        state.putParcelable("grid",gridState);
+        state.putInt("first",firstVisible);
+        state.putInt("last",lastVisible);
+        state.putInt("photoIndex",photoIndex);
+        state.putString("folder",folder);
+        state.putInt("filter",filter);
+        state.putLong("from",from);
+        state.putLong("until",until);
     }
     @Override protected void onResume() {
         super.onResume();
@@ -122,8 +150,16 @@ public class MainActivity extends Activity {
         android.util.Log.e("RawStudio","操作失败",e);
         toast(e.getMessage()==null?"操作失败":e.getMessage());
     }
+    private void rememberGrid() {
+        if(grid==null || grid.getChildCount()==0) return;
+        gridState=grid.onSaveInstanceState();
+        firstVisible=grid.getFirstVisiblePosition();
+        lastVisible=grid.getLastVisiblePosition();
+    }
     void begin(boolean edit) {
-        if(grid!=null) { position=grid.getFirstVisiblePosition(); grid=null; }
+        rememberGrid();
+        grid=null;
+        if(placeholderRequest!=null) { placeholderRequest.cancel(); placeholderRequest=null; }
         generation++;
         page.removeAllViews(); bar=row(); page.addView(bar,MATCH_PARENT,dp(56));
         WindowInsetsController c=getWindow().getInsetsController();
@@ -133,6 +169,28 @@ public class MainActivity extends Activity {
         if(folder.isEmpty()) return "全部 RAW";
         String id=DocumentsContract.getTreeDocumentId(Uri.parse(folder));
         return id.substring(Math.max(id.lastIndexOf('/'),id.lastIndexOf(':'))+1);
+    }
+    void switchPhoto(Develop source,int step) {
+        int next=photoIndex+step;
+        if(editor!=source || busy || next<0 || next>=photos.size()) return;
+        openPhoto(next,null);
+    }
+    private void openPhoto(int index,Drawable placeholder) {
+        begin(true);
+        photoIndex=index;
+        Photo photo=photos.get(index);
+        Develop current=editor=new Develop(this,photo);
+        current.show(placeholder);
+        if(placeholder!=null) return;
+        CancellationSignal signal=placeholderRequest=new CancellationSignal();
+        previews.execute(()->{
+            if(signal.isCanceled()) return;
+            Bitmap cached=lib.cachedThumbnail(photo);
+            Bitmap bitmap=cached!=null?cached:lib.systemThumbnail(photo,signal);
+            if(bitmap!=null) runOnUiThread(()->{
+                if(editor==current && !signal.isCanceled()) current.showPlaceholder(bitmap);
+            });
+        });
     }
     void gallery() {
         editor=null; settings=false; selected.clear(); begin(false);
@@ -147,7 +205,7 @@ public class MainActivity extends Activity {
         grid.setOnItemClickListener((a,v,i,id)->{
             Photo p=photos.get(i);
             if(!selected.isEmpty()) toggle(p);
-            else { begin(true); editor=new Develop(this,p); editor.show(((Tile)v).image.getDrawable()); }
+            else openPhoto(i,((Tile)v).image.getDrawable());
         });
         page.addView(grid,fill());
         grid.setVisibility(View.GONE);
@@ -170,7 +228,15 @@ public class MainActivity extends Activity {
                     if(grid.getAdapter()==null) {
                         photos=scanned;
                         grid.setAdapter(new Tiles());
-                        if(!photos.isEmpty()) grid.setSelection(Math.min(position,photos.size()-1));
+                        // Restore the exact row offset unless swiping left the old viewport.
+                        // A deleted item yields its slot to the next photo, or the last one.
+                        if(!photos.isEmpty()) {
+                            int target=Math.min(photoIndex,photos.size()-1);
+                            if(target>=0 && (target<firstVisible || target>lastVisible))
+                                grid.setSelection(target);
+                            else if(gridState!=null) grid.onRestoreInstanceState(gridState);
+                        }
+                        photoIndex=-1;
                     } else {
                         // Keep scroll position, loaded thumbnails and selection on external changes.
                         Map<String,Photo> previous=new HashMap<>();
@@ -212,7 +278,53 @@ public class MainActivity extends Activity {
     class Tile extends FrameLayout {
         final ImageView image=new ImageView(MainActivity.this);
         final TextView badge=label("",11,WHITE);
-        volatile Photo bound;
+        Photo bound;
+        volatile CancellationSignal request;
+        void bind(Photo p) {
+            if(request!=null) request.cancel();
+            bound=p;
+            image.setImageDrawable(null);
+            setContentDescription(p.name);
+            int token=generation;
+            CancellationSignal signal=new CancellationSignal();
+            request=signal;
+            cacheReads.execute(()->{
+                if(token!=generation || request!=signal) return;
+                Bitmap cached=lib.cachedThumbnail(p);
+                if(cached!=null) {
+                    display(cached,token,signal);
+                    worker.execute(()->lib.touch(p));
+                    return;
+                }
+                previews.execute(()->loadPreview(p,token,signal));
+            });
+        }
+        void loadPreview(Photo p,int token,CancellationSignal signal) {
+            if(token!=generation || request!=signal) return;
+            Bitmap preview=lib.systemThumbnail(p,signal);
+            if(token!=generation || request!=signal) return;
+            if(preview!=null) display(preview,token,signal);
+            // Once a tile is recycled, queued renders must not pin its bitmap.
+            WeakReference<Bitmap> shown=new WeakReference<>(preview);
+            worker.execute(()->{
+                if(token!=generation || request!=signal) return;
+                Bitmap current=shown.get();
+                try {
+                    Bitmap result=lib.thumbnail(p,current);
+                    if(result!=current) display(result,token,signal);
+                } catch(Exception e) {
+                    android.util.Log.w("RawStudio",p.name,e);
+                    if(current==null) display(null,token,signal);
+                }
+            });
+        }
+        void display(Bitmap bitmap,int token,CancellationSignal signal) {
+            runOnUiThread(()->{
+                if(token!=generation || request!=signal) return;
+                if(bitmap!=null) image.setImageBitmap(bitmap);
+                else image.setImageResource(android.R.drawable.ic_menu_report_image);
+            });
+        }
         Tile() {
             super(MainActivity.this); setBackgroundColor(PANEL);
             image.setScaleType(ImageView.ScaleType.CENTER_CROP); addView(image,MATCH_PARENT,MATCH_PARENT);
@@ -234,22 +346,14 @@ public class MainActivity extends Activity {
             tile.badge.setTextColor(chosen?BG:WHITE); tile.badge.setBackground(shape(chosen?GOLD:0x99000000,8));
             int pad=chosen?dp(4):0; tile.setPadding(pad,pad,pad,pad);
             tile.setBackgroundColor(chosen?GOLD:PANEL);
-            if(tile.bound!=p) {
-                tile.bound=p; tile.image.setImageDrawable(null); tile.setContentDescription(p.name);
-                int token=generation;
-                worker.execute(()->{
-                    if(token!=generation || tile.bound!=p) return;
-                    try {
-                        Bitmap b=lib.thumbnail(p);
-                        runOnUiThread(()->{ if(token==generation && tile.bound==p) tile.image.setImageBitmap(b); });
-                    } catch(Exception e) {
-                        android.util.Log.w("RawStudio",p.name,e);
-                        runOnUiThread(()->{ if(tile.bound==p) tile.image.setImageResource(android.R.drawable.ic_menu_report_image); });
-                    }
-                });
-            }
+            if(tile.bound!=p) tile.bind(p);
             return tile;
         }
+    }
+    private void resetGridPosition() {
+        gridState=null;
+        photoIndex=-1;
+        grid=null;
     }
     void folders() {
         List<String> roots=new ArrayList<>(prefs.getStringSet("trees",Collections.emptySet()));
@@ -258,22 +362,21 @@ public class MainActivity extends Activity {
         names.add("＋  添加文件夹");
         new AlertDialog.Builder(this).setTitle("文件夹").setItems(names.toArray(new String[0]),(d,i)->{
             if(i==names.size()-1) startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE),TREE);
-            else { folder=i==0?"":roots.get(i-1); position=0; gallery(); }
+            else { folder=i==0?"":roots.get(i-1); resetGridPosition(); gallery(); }
         }).show();
     }
     void filters() {
         String date=from==0?"按日期筛选":android.text.format.DateFormat.format("yyyy-MM-dd",from).toString();
         new AlertDialog.Builder(this).setTitle("筛选").setItems(new String[]{"全部状态","已导出","未导出",date,"清除全部筛选"},(d,i)->{
-            position=0;
             if(i==3) {
                 Calendar c=Calendar.getInstance(); if(from>0) c.setTimeInMillis(from);
                 new DatePickerDialog(this,(v,y,m,day)->{
-                    c.clear(); c.set(y,m,day); from=c.getTimeInMillis(); c.add(Calendar.DATE,1); until=c.getTimeInMillis(); gallery();
+                    c.clear(); c.set(y,m,day); from=c.getTimeInMillis(); c.add(Calendar.DATE,1); until=c.getTimeInMillis(); resetGridPosition(); gallery();
                 },c.get(Calendar.YEAR),c.get(Calendar.MONTH),c.get(Calendar.DAY_OF_MONTH)).show();
                 return;
             }
             if(i==4) { from=0; until=Long.MAX_VALUE; filter=0; } else filter=i;
-            gallery();
+            resetGridPosition(); gallery();
         }).show();
     }
     void setting(LinearLayout list,String name,String value,Runnable action) {
@@ -444,7 +547,8 @@ public class MainActivity extends Activity {
         super.onActivityResult(code,result,data);
         if(result!=RESULT_OK) return;
         try {
-            if(code==DELETE) gallery();
+            // onResume rebuilds the grid once the system delete dialog closes.
+            if(code==DELETE) editor=null;
             if(code==WRITE && afterWrite!=null) { afterWrite.run(); afterWrite=null; }
             if(code==CHART) {
                 if(manager==null) manage();
@@ -457,7 +561,7 @@ public class MainActivity extends Activity {
                     flags |= Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
                 lib.resolver.takePersistableUriPermission(uri,flags);
                 Set<String> roots=new LinkedHashSet<>(prefs.getStringSet("trees",Collections.emptySet()));
-                roots.add(uri.toString()); folder=uri.toString(); position=0;
+                roots.add(uri.toString()); folder=uri.toString(); resetGridPosition();
                 prefs.edit().putStringSet("trees",roots).apply();
             }
         } catch(Exception e) { fail(e); }

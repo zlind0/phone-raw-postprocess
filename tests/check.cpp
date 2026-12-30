@@ -69,6 +69,24 @@ int main(int argc, char **argv) {
     try {
       const char *path = args[i].c_str();
       cout << path << " " << run(0, path) << endl;
+      if (getenv("BENCH_TILE")) {
+        using clock = chrono::steady_clock;
+        using ms = chrono::duration<double, milli>;
+        auto bench = [&](const char *label, int op, vector<float> p) {
+          auto begin = clock::now();
+          auto out = run(op, path, p);
+          if (out.empty())
+            throw runtime_error(string(label) + " empty response");
+          cout << label << " " << ms(clock::now() - begin).count()
+               << " ms (" << out.size() << " bytes)" << endl;
+          return out;
+        };
+        auto stem = to_string(i + 1);
+        ofstream(stem + "-bench1.jpg", ios::binary) << bench("op1", 1, {});
+        ofstream(stem + "-bench2.jpg", ios::binary) << bench("op10", 10, {});
+        ofstream(stem + "-bench3.jpg", ios::binary) << bench("op10 base", 10, base);
+        continue;
+      }
       if (getenv("BENCH_RENDER")) {
         using clock = chrono::steady_clock;
         using ms = chrono::duration<double, milli>;

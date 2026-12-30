@@ -52,7 +52,7 @@ static string metadata(const char *path) {
       << (s.flip & 4 ? s.width : s.height) << '\t' << d.other.aperture;
   return out.str();
 }
-static Frame decode(const char *path, bool small, int options) {
+static Frame decode(const char *path, int maxSide, int options) {
   Frame f;
   LibRaw raw;
   raw.set_exifparser_handler(dng::Profile::read, &f.profile);
@@ -65,7 +65,7 @@ static Frame decode(const char *path, bool small, int options) {
   p.gamm[0] = p.gamm[1] = 1;
   p.output_color = 0;
   bool ahd = options & dng::AHD;
-  p.half_size = small && !ahd;
+  p.half_size = maxSide == 1600 && !ahd;
   p.user_qual = ahd ? 3 : 0;
   int flip = d.sizes.flip;
   bool warp = (options & dng::Lens) && !f.profile.warps.empty();
@@ -142,8 +142,8 @@ static Frame decode(const char *path, bool small, int options) {
     if (flip & 1) cv::flip(linear, linear, 1);
     if (flip & 4) transpose(linear, linear);
   }
-  if (small && max(w, h) > 1600) {
-    double scale = 1600. / max(w, h);
+  if (maxSide && max(w, h) > maxSide) {
+    double scale = double(maxSide) / max(w, h);
     resize(linear, linear, {}, scale, scale, INTER_AREA);
   }
   linear.convertTo(f.pixels, CV_32F, 1. / 65535);
@@ -163,10 +163,18 @@ static vector<uchar> jpeg(const Mat &m, int quality,
     throw runtime_error(tjGetErrorStr2(h.get()));
   return {data, data + len};
 }
+static void limitSide(Mat &image, int side) {
+  int longest = max(image.rows, image.cols);
+  if (longest > side) {
+    double scale = double(side) / longest;
+    resize(image, image, Size(max(1, cvRound(image.cols * scale)),
+                              max(1, cvRound(image.rows * scale))), 0, 0, INTER_AREA);
+  }
+}
 // Gallery thumbnails come from the camera's embedded JPEG preview whenever it
 // exists. Decode it at the largest TurboJPEG reduction that fits maxSide instead
 // of rendering RAW, then only encode the small preview for the webview.
-static vector<uchar> embeddedThumbnail(const char *path, int maxSide = 1024) {
+static vector<uchar> embeddedThumbnail(const char *path, int maxSide) {
   LibRaw raw;
   if (openRaw(raw, path))
     return {};
@@ -216,6 +224,8 @@ static vector<uchar> embeddedThumbnail(const char *path, int maxSide = 1024) {
   Mat image(sh, sw, CV_8UC3);
   if (tj3Decompress8(h.get(), data, t.tlength, image.data, sw * 3, TJPF_RGB))
     return {};
+  // JPEG scaling stops at 1/8, still 1024 px for an 8K preview.
+  limitSide(image, maxSide);
   if (orient & 4)
     transpose(image, image);
   if (orient & 2)
@@ -263,11 +273,12 @@ color::Correction::Correction(const Matx33f &rgb, const float *a,
 // One preview and one zoom frame. Exports may reuse the zoom frame but
 // never pin a large buffer solely for a one-off export.
 static shared_ptr<const Frame> cachedFrame(const char *path, int options, int op) {
-  const bool preview = op != 3 && op != 7;
+  const bool preview = op != 3 && op != 7 && op != 11;
+  const int maxSide = preview ? 1600 : op == 11 ? 3200 : 0;
   struct Cache {
     mutex lock;
     string path;
-    int mode = 0;
+    int mode = 0, maxSide = 0;
     shared_ptr<const Frame> frame;
 #ifndef __ANDROID__
     filesystem::file_time_type modified{};
@@ -277,7 +288,8 @@ static shared_ptr<const Frame> cachedFrame(const char *path, int options, int op
   auto &cache = frames[preview];
   lock_guard<mutex> guard(cache.lock);
   int mode = options & (dng::AHD | dng::Lens);
-  bool stale = cache.path != path || cache.mode != mode || !cache.frame;
+  bool stale = cache.path != path || cache.mode != mode ||
+               cache.maxSide != maxSide || !cache.frame;
 #ifndef __ANDROID__
   error_code ec;
   auto modified = filesystem::last_write_time(filesystem::u8path(path), ec);
@@ -285,11 +297,12 @@ static shared_ptr<const Frame> cachedFrame(const char *path, int options, int op
 #endif
   if (!stale) return cache.frame;
   cache.frame.reset(); // Release the previous large buffer before decoding.
-  auto fresh = make_shared<Frame>(decode(path, preview, mode));
+  auto fresh = make_shared<Frame>(decode(path, maxSide, mode));
   fresh->tone = make_shared<GuideCache>();
   if (op != 3 && fresh->pixels.total() * fresh->pixels.elemSize() <= 768ull * 1024 * 1024) {
     cache.path = path;
     cache.mode = mode;
+    cache.maxSide = maxSide;
 #ifndef __ANDROID__
     cache.modified = modified;
 #endif
@@ -642,9 +655,12 @@ static int processImage(int op, const char *path, const float *a, size_t n,
       text(metadata(path));
       return 0;
     }
+    const bool tile = op == 10;
+    constexpr int tileSide = 512;
+    if (tile) op = n ? 2 : 1;
     Mat image;
     if (op == 1 || op == 9) {
-      auto bytes = embeddedThumbnail(path);
+      auto bytes = embeddedThumbnail(path, tile ? tileSide : 1024);
       if (op == 9 && bytes.empty()) return 0;
       if (!bytes.empty()) {
         send(ctx, bytes.data(), bytes.size());
@@ -662,7 +678,7 @@ static int processImage(int op, const char *path, const float *a, size_t n,
           throw runtime_error("无效的 HDR+ 参数");
         n -= 2;
       }
-      if ((op == 2 || op == 3 || op == 6 || op == 7 || op == 8) && n == color::args + 1) {
+      if ((op == 2 || op == 3 || op == 6 || op == 7 || op == 8 || op == 11) && n == color::args + 1) {
         float mask = a[color::args];
         if (!(mask >= 0 && mask <= 31) || mask != int(mask))
           throw runtime_error("无效的 RAW 选项");
@@ -720,6 +736,7 @@ static int processImage(int op, const char *path, const float *a, size_t n,
       encode(ctx, image.data, image.cols, image.rows, image.step);
       return 0;
     }
+    if (tile) limitSide(image, tileSide);
     auto bytes = jpeg(image, op == 3 ? 97 : op == 1 ? 82 : 93,
                       op == 1 ? TJSAMP_420 : TJSAMP_444);
     send(ctx, bytes.data(), bytes.size());

@@ -12,7 +12,9 @@ import static studio.prp.raw.MainActivity.*;
 final class Develop {
     private final MainActivity a;
     private final Photo photo;
-    private final ImageView image;
+    private final ZoomImage image;
+    private int shownRevision=-1, detailRevision=-1;
+    private volatile boolean enlarged;
     private final TextView status;
     private final LinearLayout tabs,tools;
     private final ScrollView panel;
@@ -21,6 +23,7 @@ final class Develop {
     private Calibration.Edit edit;
     private float[] v,displayed;
     private volatile int revision;
+    private static final String PANEL_OPEN="editorPanelOpen";
     private int group;
     private static final String[] groups={"光线","色彩","HDR","细节","构图","RAW","校准"};
     private static final int[] icons={R.drawable.light,R.drawable.colour,R.drawable.hdr,R.drawable.detail,
@@ -33,8 +36,8 @@ final class Develop {
 
     Develop(MainActivity a,Photo p) {
         this.a=a; photo=p;
-        image=new ImageView(a);
-        image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        if(a.editor!=null) group=a.editor.group;
+        image=new ZoomImage(a,this::zoomChanged,step->a.switchPhoto(this,step));
         status=a.label("",12,MUTED);
         status.setGravity(Gravity.CENTER);
         tabs=a.row(); tools=a.column();
@@ -60,6 +63,7 @@ final class Develop {
         image.setImageDrawable(placeholder);
         panel.addView(tools);
         tools.setPadding(a.dp(4),0,a.dp(4),a.dp(6));
+        panel.setVisibility(a.prefs.getBoolean(PANEL_OPEN,true)?View.VISIBLE:View.GONE);
         a.page.addView(panel,MATCH_PARENT,WRAP_CONTENT);
         tabs.setBackgroundColor(PANEL);
         a.page.addView(tabs,MATCH_PARENT,a.dp(54));
@@ -68,17 +72,19 @@ final class Develop {
             ImageButton b=new ImageButton(a);
             b.setContentDescription(groups[i]); b.setTooltipText(groups[i]);
             b.setImageResource(icons[i]);
-            b.setOnClickListener(view->choose(index));
+            b.setOnClickListener(view->selectTab(index));
             tabs.addView(b,new LinearLayout.LayoutParams(0,MATCH_PARENT,1));
         }
+        updateTabs();
         load();
     }
     void load() {
-        int request=++revision;
+        int request=++revision, token=a.generation;
         a.handler.removeCallbacks(pending);
         status.setText(a.lib.autoEnabled(photo)?"正在自动调整…":"读取校准…");
         tools.removeAllViews(); edit=null;
         worker.execute(()->{
+            if(token!=a.generation || request!=revision) return;
             try(Engine.Source source=a.lib.open(photo)) {
                 Calibration.Edit recipe=a.lib.recipe(photo,source);
                 a.runOnUiThread(()->{
@@ -104,13 +110,30 @@ final class Develop {
         t.setPadding(a.dp(10),0,a.dp(10),0);
         row.addView(t,WRAP_CONTENT,a.dp(40));
     }
-    void choose(int g) {
-        group=g;
+    void showPlaceholder(Bitmap bitmap) {
+        if(displayed==null) image.setImageBitmap(bitmap);
+    }
+    private void selectTab(int index) {
+        if(index!=group) {
+            panel.setVisibility(View.VISIBLE);
+            choose(index);
+        } else {
+            panel.setVisibility(panel.getVisibility()==View.VISIBLE?View.GONE:View.VISIBLE);
+            updateTabs();
+        }
+        a.prefs.edit().putBoolean(PANEL_OPEN,panel.getVisibility()==View.VISIBLE).apply();
+    }
+    private void updateTabs() {
+        int active=panel.getVisibility()==View.VISIBLE?group:-1;
         for(int i=0;i<groups.length;i++) {
             ImageButton b=(ImageButton)tabs.getChildAt(i);
-            b.setSelected(i==g); b.setColorFilter(i==g?GOLD:MUTED);
-            b.setBackgroundColor(i==g?0xff393127:Color.TRANSPARENT);
+            b.setSelected(i==active); b.setColorFilter(i==active?GOLD:MUTED);
+            b.setBackgroundColor(i==active?0xff393127:Color.TRANSPARENT);
         }
+    }
+    void choose(int g) {
+        group=g;
+        updateTabs();
         if(edit==null) return;
         tools.removeAllViews(); panel.scrollTo(0,0);
         LinearLayout head=a.row();
@@ -273,12 +296,48 @@ final class Develop {
                     if(a.editor!=this || revision!=request) return;
                     image.clearColorFilter(); image.setImageBitmap(b); displayed=args;
                     status.setText("");
+                    shownRevision=request;
+                    zoomChanged();
                 });
                 java.io.File target=a.lib.thumb(photo);
                 if(request==revision && Arrays.equals(args,a.lib.recipe(photo,source).values)) a.lib.store(photo,b,target);
             } catch(Exception e) {
                 a.runOnUiThread(()->{if(a.editor==this && revision==request) {status.setText("渲染失败"); a.fail(e);}});
             }
+        });
+    }
+
+    private final Runnable detail=this::renderDetail;
+    private void zoomChanged() {
+        enlarged=image.enlarged();
+        a.handler.removeCallbacks(detail);
+        if(enlarged && shownRevision==revision && detailRevision!=revision)
+            a.handler.postDelayed(detail,220);
+    }
+    private void renderDetail() {
+        if(a.editor!=this || !enlarged || shownRevision!=revision || detailRevision==revision) return;
+        int request=revision, token=a.generation;
+        detailRevision=request;
+        float[] args=displayed;
+        worker.execute(()->{
+            Bitmap result=null;
+            try {
+                if(enlarged && request==revision && token==a.generation) {
+                    try(Engine.Source source=a.lib.open(photo)) {
+                        byte[] data=source.call(11,args);
+                        if(enlarged && request==revision && token==a.generation)
+                            result=BitmapFactory.decodeByteArray(data,0,data.length);
+                    }
+                }
+            } catch(Exception e) {
+                android.util.Log.w("RawStudio","无法加载高清预览",e);
+            }
+            Bitmap bitmap=result;
+            a.runOnUiThread(()->{
+                if(a.editor!=this || request!=revision || token!=a.generation) return;
+                if(bitmap!=null) image.setImageBitmap(bitmap);
+                else detailRevision=-1;
+            });
         });
     }
 

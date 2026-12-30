@@ -244,43 +244,64 @@ final class Library {
         if(autoEnabled(p)) version+=prefs.getString("meter:"+p.key,"");
         return new File(thumbs,p.key+"-"+Engine.hash(version)+".jpg");
     }
-    Bitmap thumbnail(Photo p) throws Exception {
-        if(cacheBytes<0) trim();
+    // Readers only see complete files (published by rename). Keep LRU updates
+    // and all Engine.Source work on the serial worker.
+    Bitmap cachedThumbnail(Photo p) {
+        if(hasProfiles && !prefs.contains("camera:"+p.key)) return null;
+        File f=thumb(p);
+        return f.exists()?BitmapFactory.decodeFile(f.getPath()):null;
+    }
+    void touch(Photo p) {
+        File f=recent.get(p.key);
+        if(f==null) f=thumb(p);
+        f.setLastModified(System.currentTimeMillis());
+    }
+    Bitmap systemThumbnail(Photo p,android.os.CancellationSignal signal) {
+        try {
+            Bitmap b=resolver.loadThumbnail(p.uri,new android.util.Size(512,512),signal);
+            // Some DNGs have only a 1x1 placeholder in their first directory.
+            if(b!=null && Math.max(b.getWidth(),b.getHeight())>=128) return b;
+        } catch(IOException | RuntimeException ignored) {
+            // Providers need not support RAW thumbnails.
+        }
+        return null;
+    }
+    Bitmap thumbnail(Photo p,Bitmap preview) throws Exception {
         Calibration.Edit edit=recipe(p,null);
         File f=thumb(p);
-        Bitmap b=f.exists()?BitmapFactory.decodeFile(f.getPath()):null;
-        if(b!=null) {
-            recent.get(p.key);
-            f.setLastModified(System.currentTimeMillis());
-            return b;
-        }
-        // Keep the embedded JPEG fast path for untouched gallery entries.
+        // A system preview is final only when no development settings apply.
         boolean metered=autoEnabled(p) && (edit.active() || prefs.contains("meter:"+p.key));
         boolean edited=prefs.contains("edit"+p.key) || edit.active() || metered;
+        if(!edited && preview!=null) return store(p,preview,f);
         byte[] bytes;
         try(Engine.Source raw=open(p)) {
             if(metered) {
                 applyAuto(p,raw,edit.values);
                 f=thumb(p);
             }
-            bytes=edited?raw.call(2,edit.values):raw.call(1);
+            bytes=edited?raw.call(10,edit.values):raw.call(10);
         }
-        b=BitmapFactory.decodeByteArray(bytes,0,bytes.length);
+        Bitmap b=BitmapFactory.decodeByteArray(bytes,0,bytes.length);
         if(b==null) throw new IOException("缩略图解码失败");
-        if(f.equals(thumb(p))) return store(p,b,f);
+        if(f.equals(thumb(p))) writeThumbnail(p,f,bytes,null);
         return b;
     }
     Bitmap store(Photo p,Bitmap b,File f) throws IOException {
-        if(cacheBytes<0) trim();
         float scale=Math.min(1f,512f/Math.max(b.getWidth(),b.getHeight()));
         Bitmap small=Bitmap.createScaledBitmap(b,Math.max(1,Math.round(b.getWidth()*scale)),
                 Math.max(1,Math.round(b.getHeight()*scale)),true);
+        writeThumbnail(p,f,null,small);
+        return small;
+    }
+    private void writeThumbnail(Photo p,File f,byte[] jpeg,Bitmap small) throws IOException {
+        if(cacheBytes<0) trim();
         File tmp=File.createTempFile("thumb",".part",thumbs);
         try {
             try(OutputStream out=new FileOutputStream(tmp)) {
-                if(!small.compress(Bitmap.CompressFormat.JPEG,88,out)) throw new IOException("缓存编码失败");
+                if(jpeg!=null) out.write(jpeg);
+                else if(!small.compress(Bitmap.CompressFormat.JPEG,88,out)) throw new IOException("缓存编码失败");
             }
-            if(!f.equals(thumb(p))) return small;
+            if(!f.equals(thumb(p))) return;
             File old=recent.get(p.key);
             long previous=old==null?0:old.length();
             if(!tmp.renameTo(f)) throw new IOException("缓存写入失败");
@@ -288,7 +309,6 @@ final class Library {
             cacheBytes+=f.length()-previous;
             recent.put(p.key,f);
             trim();
-            return small;
         } finally {
             tmp.delete();
         }
@@ -298,7 +318,10 @@ final class Library {
             cacheBytes=0;
             File[] files=thumbs.listFiles();
             if(files==null) return;
-            Arrays.sort(files,Comparator.comparingLong(File::lastModified));
+            // Avoid a filesystem stat on both operands of every comparison.
+            Map<File,Long> modified=new HashMap<>();
+            for(File f:files) modified.put(f,f.lastModified());
+            Arrays.sort(files,Comparator.comparingLong(modified::get));
             for(File f:files) {
                 if(!f.getName().endsWith(".jpg") || f.getName().length()<43) { f.delete(); continue; }
                 File old=recent.put(f.getName().substring(0,43),f);
